@@ -71,11 +71,13 @@ pip install -r requirements.txt
 ### 5. 🔑 Configure Environment Variables
 
 Create a `.env` file in the root directory of your project with your Slack API tokens and secrets:
+
 ```
 SLACK_BOT_TOKEN=xoxb-YOUR_BOT_TOKEN
 SLACK_APP_TOKEN=xapp-YOUR_APP_TOKEN
 SLACK_SIGNING_SECRET=YOUR_SIGNING_SECRET
 ```
+
 - `SLACK_BOT_TOKEN`: Your bot user OAuth token (starts with `xoxb-`). Find this under "OAuth & Permissions" in your Slack App settings.
 - `SLACK_APP_TOKEN`: Your App-Level Token for Socket Mode (starts with `xapp-`). Generate this under "Basic Information" -> "App-Level Tokens" in your Slack App settings.
 - `SLACK_SIGNING_SECRET`: Your app's signing secret. Find this under "Basic Information" -> "App Credentials" in your Slack App settings.
@@ -125,14 +127,14 @@ The bot's knowledge base behavior and content handling can be customized in `ser
 * `DOCS_DIR`: (Default: `docs`) Specifies the directory where your Markdown files are stored.
 * `GITHUB_REPO_BASE_URL_PATTERN`: Defines the base URL for generating direct links to your GitHub repositories' READMEs. Modify `{repo_name}` if your repository naming convention or base URL differs.
 * `GITHUB_REPO_NAME_MAPPING`: A Python dictionary to map internal service keys (derived from your `.md` filenames) to the actual GitHub repository names if they are different.
-    ```python
+    ```
     GITHUB_REPO_NAME_MAPPING = {
         "metrics-alerts-sm": "metrics-alerts-self-monitoring",
         # Add other mappings as needed
     }
     ```
 * `SERVICE_DISPLAY_NAMES`: A dictionary to provide user-friendly display names for your services. These names will appear in bot responses and buttons.
-    ```python
+    ```
     SERVICE_DISPLAY_NAMES = {
         "metrics-alerts-sm": "Metrics Alerts Self Monitoring",
         "log-alerts": "Log Alerts",
@@ -147,13 +149,13 @@ Interact with the NetTools Helper Bot in any channel it's invited to.
 
 * **Get General Help (List All Services):**
     ```
-    @your_bot_name help
+    help
     ```
     *(The bot will respond with a list of all available services as clickable buttons.)*
 
 * **Get Help for a Specific Service:**
     ```
-    @your_bot_name <service name>
+    <service name>
     ```
     Example:
     ```
@@ -163,7 +165,7 @@ Interact with the NetTools Helper Bot in any channel it's invited to.
 
 * **Query a Specific Topic within a Service:**
     ```
-    @your_bot_name <service name> <topic keyword(s)>
+    <service name> <topic keyword(s)>
     ```
     Example:
     ```
@@ -189,13 +191,13 @@ Interact with the NetTools Helper Bot in any channel it's invited to.
 The bot parses Markdown files (`.md`) located within the `docs/` directory. For optimal interaction:
 
 * **Headings (`#` and `##`)**: These are recognized as sections and are used to create clickable buttons in Slack.
+
     * `# Introduction` (H1) -> Button: "Introduction"
     * `## Environment Variables` (H2) -> Button: "Environment Variables"
+      
 * **Code Blocks**: Enclose multi-line code within triple backticks (\`\`\`) to render them as properly formatted code blocks in Slack messages.
-    ```markdown
-    ```python
-    print("Hello, NetTools!")
     ```
+    print("Hello, NetTools!")
     ```
 * **Links**: Standard Markdown links `[text](url)` will be automatically converted to Slack's `<url|text>` format.
 * **Bold Text**: Use `**text**` or `__text__` for bold text, which will be converted to Slack's `*text*` format.
