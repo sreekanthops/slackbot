@@ -11,20 +11,48 @@ logger = logging.getLogger(__name__)
 loaded_knowledge_bases = {}
 normalized_service_names = {} # Stores user-friendly names mapped to actual service keys
 
-# --- Configuration (Removed SERVICE_CONFIG, now dynamic) ---
+# --- Configuration ---
 DOCS_DIR = "docs" # Path relative to the main bot directory
+
 # Base URL for the GitHub repository, where services READMEs are expected to live.
-# The {service_name} will be inserted here dynamically for each README found.
-GITHUB_REPO_BASE_URL_PATTERN = "https://github.ibm.com/nettools/{service_name}/blob/develop"
+# The {repo_name} placeholder will now use the mapped repository name.
+GITHUB_REPO_BASE_URL_PATTERN = "https://github.ibm.com/nettools/{repo_name}/blob/develop"
+
+# --- MAPPING FOR GITHUB REPOSITORY NAMES ---
+# This dictionary maps the local service key (from filename) to the actual GitHub repo name.
+# Add entries here ONLY for services where the GitHub repository name is DIFFERENT from the .md filename.
+# If the .md filename is the same as the GitHub repo name, you DO NOT need to add it here.
+GITHUB_REPO_NAME_MAPPING = {
+    "metrics-alerts-sm": "metrics-alerts-self-monitoring", # Example: maps 'metrics-alerts-sm.md' to 'metrics-alerts-self-monitoring' repo
+    "vun-ticket": "vulnerability-ticket-repo", # Assuming 'vun-ticket.md' maps to 'vulnerability-ticket-repo' repo
+    # Add other necessary mappings
+}
+
+# --- MAPPING FOR DISPLAY NAMES ---
+# This dictionary maps the internal service key (from filename) to a user-friendly display name.
+# This name will be used in bot responses.
+SERVICE_DISPLAY_NAMES = {
+    "metrics-alerts-sm": "Metrics Alerts Self Monitoring",
+    "log-alerts": "Log Alerts", 
+    "vun-ticket": "Vulnerability Ticket",
+    # Add other display names as needed. If a service isn't here, it will default to Title Case of its key.
+}
 
 
 class KnowledgeBaseCore:
     def __init__(self, service_name, readme_path, base_github_url):
-        self.service_name = service_name
+        self.service_name = service_name # e.g., "metrics-alerts-sm"
+        # Set a user-friendly display name for the service
+        self.display_name = SERVICE_DISPLAY_NAMES.get(service_name, service_name.replace('-', ' ').title())
+        
         self.readme_path = readme_path
         self.base_github_url = base_github_url
         self.content = self._load_readme_content()
-        self.sections = self._parse_sections()
+        # sections will now store: normalized_key -> (original_display_title, full_content)
+        self.sections = {} 
+        # section_order will store: normalized_key in the order they appear in the README
+        self.section_order = [] 
+        self._parse_sections()
 
     def _load_readme_content(self):
         if not os.path.exists(self.readme_path):
@@ -32,44 +60,59 @@ class KnowledgeBaseCore:
         with open(self.readme_path, "r", encoding="utf-8") as f:
             return f.read()
 
+    def _normalize_section_key(self, title_text):
+        """Helper to create a consistent, normalized key for internal lookup (can be singularized)."""
+        normalized_key = title_text.lower().replace(' ', '-')
+        # Apply specific normalization rules for 's' and 'faq' only for the KEY
+        if normalized_key.endswith("s") and normalized_key not in ["faqs", "metrics"]:
+            normalized_key = normalized_key[:-1] # This is for internal lookup consistency
+        if normalized_key == "faqs":
+            normalized_key = "faq"
+        return normalized_key
+
     def _parse_sections(self):
-        sections = defaultdict(str)
-        # Regex to find H2 headings and capture content until next H1/H2 or end of file
-        pattern = re.compile(r"(^##\s*(.*?)\s*$(.*?)(?=^#\s.*|^##\s.*|$))", re.MULTILINE | re.DOTALL)
+        # Regex to find all H1 or H2 headings and their starting positions.
+        heading_pattern = re.compile(r"^(#+)\s*(.*?)\s*$", re.MULTILINE)
         
-        # Handle content before the first H2 as "overview"
-        current_section = "overview"
-        if self.content:
-            first_h2_match = re.search(r"^##\s*.*$", self.content, re.MULTILINE)
-            if first_h2_match:
-                intro_content = self.content[:first_h2_match.start()].strip()
-                if intro_content:
-                    sections[current_section] = intro_content
-
-            for match in pattern.finditer(self.content):
-                full_match_content = match.group(0).strip()
-                heading_title = match.group(2).strip().lower()
-                
-                # Normalize section titles for easier lookup
-                if heading_title.endswith("s") and heading_title not in ["faqs", "metrics"]:
-                    heading_title = heading_title[:-1]
-                
-                if heading_title == "faqs":
-                    heading_title = "faq"
-                
-                sections[heading_title] = full_match_content
-        return sections
-
-    def _format_section_for_slack(self, section_title, section_content, github_link_suffix=""):
-        # Generate GitHub anchor link. Use service-specific title for consistency.
-        anchor_name = section_title.lower().replace(' ', '-')
-        if anchor_name == "faqs":
-             pass
-        elif anchor_name.endswith("s") and anchor_name not in ["metrics"]:
-             anchor_name = anchor_name[:-1]
+        # Store (heading_level, original_title_text, start_index) for each heading
+        found_headings_meta = []
         
-        anchor_name = re.sub(r'[^\w-]', '', anchor_name)
+        for match in heading_pattern.finditer(self.content):
+            level = len(match.group(1)) # Number of '#' characters
+            original_title_text = match.group(2).strip()
+            
+            # We are interested in H1 and H2 for buttons and main sections
+            if level == 1 or level == 2:
+                found_headings_meta.append((level, original_title_text, match.start()))
 
+        # Now, iterate through the found headings and extract their content
+        for i, (level, original_title_text, start_index) in enumerate(found_headings_meta):
+            # The content for this section goes from the start of the current heading line
+            # up to the start of the next heading.
+            
+            # Determine the end index of the section content
+            content_end_index = len(self.content)
+            if i + 1 < len(found_headings_meta):
+                content_end_index = found_headings_meta[i+1][2] # Start index of the next heading
+
+            # The full section content includes the heading line itself and its subsequent content.
+            full_section_content = self.content[start_index:content_end_index].strip()
+            
+            # Normalize the title for the KEY (internal lookup)
+            normalized_key = self._normalize_section_key(original_title_text)
+            
+            # Store the original title text along with the content, mapped by the normalized key
+            # Only add if not already present to avoid duplicates if headings are identical
+            if normalized_key not in self.sections:
+                self.sections[normalized_key] = (original_title_text, full_section_content)
+                self.section_order.append(normalized_key) # Store order
+
+    def _format_section_for_slack(self, normalized_section_key, original_section_title, section_content):
+        # Anchor name: derived directly from original title, lowercased, hyphenated, NO singularization.
+        anchor_name = original_section_title.lower().replace(' ', '-')
+        anchor_name = re.sub(r'[^\w-]', '', anchor_name) # Final cleanup for non-word chars
+
+        # Use the base_github_url that was already correctly resolved to the actual repo name
         github_link = f"{self.base_github_url}/README.md#{quote(anchor_name)}"
 
         # Convert Markdown to Slack's mrkdwn format
@@ -78,15 +121,15 @@ class KnowledgeBaseCore:
         slack_formatted_content = re.sub(r'\*\*(.*?)\*\*', r'*\1*', slack_formatted_content) # **bold** -> *bold*
         slack_formatted_content = re.sub(r'__(.*?)__', r'*\1*', slack_formatted_content) # __bold__ -> *bold*
         slack_formatted_content = re.sub(r'```(.*?)```', r'`\1`', slack_formatted_content, flags=re.DOTALL) # Code blocks to inline code
-        slack_formatted_content = re.sub(r'^##\s*', '', slack_formatted_content, flags=re.MULTILINE) # Remove H2 markdown
+        
+        # Remove only the heading line itself, as the full section content was passed in
+        slack_formatted_content = re.sub(r'^(#+)\s*.*$', '', slack_formatted_content, flags=re.MULTILINE)
         slack_formatted_content = slack_formatted_content.strip()
 
-        # Append the "Read full wiki" link, but ensure it's a new line and clear
-        if github_link:
-            link_text = f"{self.service_name.replace('-', ' ').title()} - {section_title.title()} Section"
-            if github_link_suffix: # For cases like "Overview Section" vs "Full Wiki"
-                link_text = f"{self.service_name.replace('-', ' ').title()} - {github_link_suffix} Section"
 
+        # Append the "Read full wiki" link, ensuring it uses the original_section_title for display
+        if github_link:
+            link_text = f"{self.display_name} - {original_section_title} Section" 
             slack_formatted_content += f"\n\n📖 _Read full wiki: <{github_link}|{link_text}>_"
         
         return slack_formatted_content
@@ -97,7 +140,8 @@ class KnowledgeBaseCore:
         found_section_content = None
         section_key = None
 
-        normalized_query = query_lower
+        # Normalize query to match how section keys are stored (lowercase, hyphenated, s-removed)
+        normalized_query = query_lower.replace(' ', '-')
         if normalized_query.endswith("s") and normalized_query not in ["faqs", "metrics"]:
             normalized_query = normalized_query[:-1]
         if normalized_query == "faqs":
@@ -109,7 +153,7 @@ class KnowledgeBaseCore:
                (key.endswith("s") and normalized_query == key[:-1]) or \
                (normalized_query == "faq" and key == "faqs") or \
                (key == "faqs" and normalized_query == "faq"):
-                found_section_content = self.sections[key]
+                found_section_content = self.sections[key] # This will be (original_title, full_content)
                 section_key = key
                 break
         
@@ -117,21 +161,22 @@ class KnowledgeBaseCore:
         fallback_text = "I couldn't find information for your query."
 
         if found_section_content:
-            fallback_text = f"Here's information on {section_key.title()} for {self.service_name.replace('-', ' ').title()}."
+            original_title_display, content_text = found_section_content
+            fallback_text = f"Here's information on {original_title_display} for {self.display_name}." 
             
-            # Use the "Service - Section Name" header as seen in the desired screenshot
             blocks.append({
                 "type": "section",
                 "text": {
                     "type": "mrkdwn",
-                    "text": f"✅ *{self.service_name.replace('-', ' ').title()} - {section_key.title()}*\n\n"
-                            f"{self._format_section_for_slack(section_key, found_section_content, section_key.title())}"
+                    "text": f"✅ *{self.display_name} - {original_title_display}*\n\n"
+                            f"{self._format_section_for_slack(section_key, original_title_display, content_text)}" # No github_link_suffix needed
                 }
             })
         else:
             # Fallback to searching within content if no direct section match
             relevant_content = []
-            for sec_title, content in self.sections.items():
+            for sec_title_key, (original_sec_title_display, content) in self.sections.items(): 
+                # Search within the full section content
                 if re.search(r'\b' + re.escape(query_lower) + r'\b', content.lower()):
                     # Create a snippet for the search result
                     summary_start_index = content.lower().find(query_lower)
@@ -145,17 +190,17 @@ class KnowledgeBaseCore:
                     
                     # Format the snippet with a clear header
                     relevant_content.append(
-                        f"🔍 *Found in {sec_title.title()} Section:*\n"
-                        f"{self._format_section_for_slack(sec_title, snippet, sec_title.title())}"
+                        f"🔍 *Found in {original_sec_title_display} Section:*\n" 
+                        f"{self._format_section_for_slack(sec_title_key, original_sec_title_display, snippet)}" 
                     )
             
             if relevant_content:
-                fallback_text = f"I found some related information for '{query}' in {self.service_name.replace('-', ' ')}."
+                fallback_text = f"I found some related information for '{query}' in {self.display_name}." 
                 blocks.append({
                     "type": "section",
                     "text": {
                         "type": "mrkdwn",
-                        "text": f"🧐 Here's what I found for '{query}' in *{self.service_name.replace('-', ' ').title()}*:\n\n" + "\n\n".join(relevant_content)
+                        "text": f"🧐 Here's what I found for '{query}' in *{self.display_name}*:\n\n" + "\n\n".join(relevant_content) 
                     }
                 })
             else:
@@ -165,15 +210,16 @@ class KnowledgeBaseCore:
                     "type": "section",
                     "text": {
                         "type": "mrkdwn",
-                        "text": f"😔 Sorry <@{user_id}>, I couldn't find specific information for '{query}' within *{self.service_name.replace('-', ' ').title()}*."
+                        "text": f"😔 Sorry <@{user_id}>, I couldn't find specific information for '{query}' within *{self.display_name}*." 
                     }
                 })
 
         return blocks, fallback_text
     
     def get_help_blocks(self, user_id):
-        fallback_text = f"Here's how I can help with {self.service_name.replace('-', ' ')}."
+        fallback_text = f"Here's how I can help with {self.display_name}." 
         
+        # Use the base_github_url that was already correctly resolved to the actual repo name
         full_wiki_url = f"{self.base_github_url}/README.md"
         
         # Initial message section for the help block
@@ -181,9 +227,9 @@ class KnowledgeBaseCore:
             "type": "section",
             "text": {
                 "type": "mrkdwn",
-                "text": f"👋 Hey <@{user_id}>! Here's what I can tell you about *{self.service_name.replace('-', ' ').title()}*:\n"
+                "text": f"👋 Hey <@{user_id}>! Here's what I can tell you about *{self.display_name}*:\n" 
                         f"Click a button below for quick info or type `{self.service_name.replace('-', ' ')} <topic>`.\n\n"
-                        f"To view the full wiki: <{full_wiki_url}|{self.service_name.replace('-', ' ').title()} Full Wiki>"
+                        f"To view the full wiki: <{full_wiki_url}|{self.display_name} Full Wiki>" 
             }
         }
         
@@ -193,32 +239,21 @@ class KnowledgeBaseCore:
             "elements": []
         }
 
-        # Add "Overview" button if content exists
-        if "overview" in self.sections and self.sections["overview"].strip():
-            actions_block["elements"].append({
-                "type": "button",
-                "text": {"type": "plain_text", "text": "Overview", "emoji": True},
-                "value": "overview",
-                "style": "primary", # <-- ADDED THIS LINE
-                "action_id": f"{self.service_name}_topic_query_button_overview"
-            })
-
-        # Add buttons for other sections
-        for section_key in sorted(self.sections.keys()):
-            if section_key == "overview":
-                continue 
-
-            button_text = section_key.replace('_', ' ').title()
+        # Add buttons for all sections found from H1 or H2 headings, preserving order
+        for section_key in self.section_order: 
+            original_title_display, _ = self.sections[section_key] # Get the original display title
+            button_text = original_title_display # Use the original title for the button label
             
+            # Ensure button text doesn't exceed Slack's limit
             if len(button_text) > 75:
                 button_text = button_text[:72] + "..."
 
             actions_block["elements"].append({
                 "type": "button",
                 "text": {"type": "plain_text", "text": button_text, "emoji": True},
-                "value": section_key,
-                "style": "primary", # <-- ADDED THIS LINE
-                "action_id": f"{self.service_name}_topic_query_button_{section_key.replace(' ', '_')}"
+                "value": section_key, # The value is the normalized key for lookup
+                "style": "primary", 
+                "action_id": f"{self.service_name}_topic_query_button_{section_key.replace('-', '_')}" # Action ID uses underscores
             })
             
         blocks = [initial_message_block]
@@ -249,13 +284,14 @@ def initialize_knowledge_base_system():
             service_name_key = filename[:-3] # Remove .md extension to get service name
             readme_path = os.path.join(DOCS_DIR, filename)
             
-            # Dynamically construct the GitHub URL based on the service name
-            base_github_url_for_kb = GITHUB_REPO_BASE_URL_PATTERN.format(service_name=service_name_key)
+            # Use GITHUB_REPO_NAME_MAPPING for the actual repo name
+            actual_github_repo_name = GITHUB_REPO_NAME_MAPPING.get(service_name_key, service_name_key)
+            base_github_url_for_kb = GITHUB_REPO_BASE_URL_PATTERN.format(repo_name=actual_github_repo_name)
             
             # Populate normalized_service_names for fuzzy matching
             normalized_service_names[service_name_key] = service_name_key
             normalized_service_names[service_name_key.replace('-', ' ')] = service_name_key
-            # Add specific aliases if needed (you can extend this with more complex aliases)
+            # Add specific aliases (e.g., short forms, common misspellings) that map to the service_name_key
             if service_name_key == "metrics-alerts-sm":
                 normalized_service_names["metrics alerts self monitoring"] = service_name_key
                 normalized_service_names["metrics alerts sm"] = service_name_key
