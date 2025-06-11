@@ -118,11 +118,15 @@ def handle_all_messages(message, say):
 
         if not query or query.lower() == "help":
             print("DEBUG: Log-alerts help requested.")
-            available_topics = ", ".join([f"`{title}`" for title in log_alerts_kb_instance.section_titles])
-            say(f"Hey <@{user_id}>! 👋 I can tell you about the `log-alerts` service. "
-                "You can ask me specific questions based on the following topics: 📚\n\n"
+            # Changed to list topics line by line with bullet points
+            available_topics = "\n".join([f"• `{title}`" for title in log_alerts_kb_instance.section_titles])
+            say(
+                f"🌟 Hey <@{user_id}>! I'm your dedicated Log Alerts knowledge base. 📚 I can help you understand the `log-alerts` service.\n\n"
+                f"You can ask me specific questions based on these topics:\n\n"
                 f"{available_topics}\n\n"
-                f"For example: `log-alerts What is its purpose?` or `log-alerts troubleshooting` ✨")
+                f"For example: `log-alerts purpose?` or `log-alerts troubleshooting` ✨\n"
+                f"Let's explore together! 🚀"
+            )
             return
         
         print(f"DEBUG: Log-alerts query: '{query}'")
@@ -132,22 +136,30 @@ def handle_all_messages(message, say):
             print("DEBUG: Answer found for log-alerts query.")
             if len(answer) > 3500:
                 answer = answer[:3500] + "...\n\n_Answer truncated. Please check the full README for more._"
-            say(f"Here's what I found about '{query}' in the `log-alerts` documentation, <@{user_id}>: \n\n"
+            say(
+                f"🔎 Here's what I found about '{query}' in the `log-alerts` documentation, <@{user_id}>: \n\n"
                 f"```\n{answer}\n```\n\n"
-                f"Hope this helps! 🚀")
+                f"Hope this insightful information helps you out! 😊"
+            )
         else:
             print("DEBUG: No answer found for log-alerts query.")
-            say(f"Hmm, <@{user_id}>, I couldn't find a relevant section for '{query}' in the `log-alerts` documentation. 😔\n"
-                "Try rephrasing your question or ask about specific sections like: "
+            say(
+                f"🤔 Hmm, <@{user_id}>, I couldn't find a relevant section for '{query}' in the `log-alerts` documentation. "
+                "My apologies for not finding a perfect match! 😔\n\n"
+                f"Perhaps try rephrasing your question or ask about specific sections like:\n"
                 f"{', '.join([f'`{title}`' for title in log_alerts_kb_instance.section_titles])}. \n\n"
-                f"You can also just type `log-alerts` for a list of topics. 🤔")
+                f"You can also just type `log-alerts` for a list of all available topics. Let's try again! 💡"
+            )
     else:
         print("DEBUG: Unrecognized command.")
         if is_direct_mention or is_dedicated_channel:
             say(
-                f"Sorry <@{user_id}>, I didn’t quite get that. "
-                "I can help with reminders or tell you about `log-alerts`. "
-                "Type `remind help` or `log-alerts help` for more info. 🤖"
+                f"👋 Hello <@{user_id}>! I'm your helpful Nettools Bot. "
+                "I specialize in two main areas: reminders and `log-alerts` knowledge. 🤖\n\n"
+                "To get started, try:\n"
+                "• `remind help` for reminder commands ⏰\n"
+                "• `log-alerts help` for documentation queries 📚\n\n"
+                "I'm here to assist you efficiently! ✨"
             )
         else:
             print("DEBUG: Unrecognized command, but not in dedicated channel or direct mention, so no response sent.")
