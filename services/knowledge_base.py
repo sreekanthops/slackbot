@@ -71,41 +71,77 @@ class KnowledgeBaseCore:
         return normalized_key
 
     def _parse_sections(self):
-        # Regex to find all H1 or H2 headings and their starting positions.
-        heading_pattern = re.compile(r"^(#+)\s*(.*?)\s*$", re.MULTILINE)
+        # 1. Identify fenced code blocks (lines starting with ```)
+        # Corrected regex for code fences
+        code_fence_pattern = re.compile(r"^```[^\n]*$", re.MULTILINE) 
+        code_blocks = [] # Stores (start_index, end_index) for each code block
+        in_code_block = False
+        current_code_block_start_index = -1
+
+        # Iterate through lines to find paired fences and their character indices
+        lines = self.content.splitlines(keepends=True) # Keep newlines to preserve accurate indices
+        current_char_index = 0
         
-        # Store (heading_level, original_title_text, start_index) for each heading
+        for line in lines:
+            if code_fence_pattern.match(line):
+                if not in_code_block:
+                    in_code_block = True
+                    current_code_block_start_index = current_char_index # Start of the opening fence line
+                else:
+                    in_code_block = False
+                    # End of the closing fence line, exclusive of the fence itself
+                    code_blocks.append((current_code_block_start_index, current_char_index + len(line)))
+                    current_code_block_start_index = -1 # Reset
+            current_char_index += len(line)
+        
+        # Handle case where file ends with an unclosed code block (unlikely but robust)
+        if in_code_block and current_code_block_start_index != -1:
+            code_blocks.append((current_code_block_start_index, len(self.content)))
+
+        # 2. Find headings, excluding those within identified code blocks
+        heading_pattern = re.compile(r"^(#+)\s*(.*?)\s*$", re.MULTILINE)
         found_headings_meta = []
         
         for match in heading_pattern.finditer(self.content):
+            heading_start_index = match.start()
+            
+            is_inside_code_block = False
+            for cb_start, cb_end in code_blocks:
+                # Check if heading_start_index falls within a code block range.
+                # A heading line should not be included if its start is strictly
+                # after the opening fence and before the closing fence.
+                if cb_start < heading_start_index < cb_end:
+                    is_inside_code_block = True
+                    break
+            
+            if is_inside_code_block:
+                continue # Skip this match, it's inside a code block
+
             level = len(match.group(1)) # Number of '#' characters
             original_title_text = match.group(2).strip()
             
-            # We are interested in H1 and H2 for buttons and main sections
-            if level == 1 or level == 2:
+            if level == 1 or level == 2: # Only consider H1 and H2 for sections/buttons
                 found_headings_meta.append((level, original_title_text, match.start()))
 
-        # Now, iterate through the found headings and extract their content
+        # 3. Now, iterate through the filtered headings and extract their content
+        sections_temp = {}
+        section_order_temp = []
+        
         for i, (level, original_title_text, start_index) in enumerate(found_headings_meta):
-            # The content for this section goes from the start of the current heading line
-            # up to the start of the next heading.
-            
-            # Determine the end index of the section content
             content_end_index = len(self.content)
             if i + 1 < len(found_headings_meta):
                 content_end_index = found_headings_meta[i+1][2] # Start index of the next heading
 
-            # The full section content includes the heading line itself and its subsequent content.
             full_section_content = self.content[start_index:content_end_index].strip()
             
-            # Normalize the title for the KEY (internal lookup)
             normalized_key = self._normalize_section_key(original_title_text)
             
-            # Store the original title text along with the content, mapped by the normalized key
-            # Only add if not already present to avoid duplicates if headings are identical
-            if normalized_key not in self.sections:
-                self.sections[normalized_key] = (original_title_text, full_section_content)
-                self.section_order.append(normalized_key) # Store order
+            if normalized_key not in sections_temp: # Prevent duplicates for identical headings
+                sections_temp[normalized_key] = (original_title_text, full_section_content)
+                section_order_temp.append(normalized_key)
+
+        self.sections = sections_temp
+        self.section_order = section_order_temp
 
     def _format_section_for_slack(self, normalized_section_key, original_section_title, section_content):
         # Anchor name: derived directly from original title, lowercased, hyphenated, NO singularization.
@@ -169,7 +205,7 @@ class KnowledgeBaseCore:
                 "text": {
                     "type": "mrkdwn",
                     "text": f"✅ *{self.display_name} - {original_title_display}*\n\n"
-                            f"{self._format_section_for_slack(section_key, original_title_display, content_text)}" # No github_link_suffix needed
+                            f"{self._format_section_for_slack(section_key, original_title_display, content_text)}" 
                 }
             })
         else:
@@ -373,6 +409,7 @@ def process_query_command(cleaned_text, user_id):
         if cleaned_text.lower().startswith(user_friendly_name):
             if len(cleaned_text.lower()) == len(user_friendly_name) or \
                (len(cleaned_text.lower()) > len(user_friendly_name) and cleaned_text.lower()[len(user_friendly_name)] == ' '):
+                # Corrected: 'user_text_start_index' replaced with 'user_friendly_name'
                 score = fuzz.token_set_ratio(user_friendly_name, cleaned_text.lower()[:len(user_friendly_name) + (1 if len(cleaned_text.lower()) > len(user_friendly_name) else 0)])
                 if score > best_match_score and score >= 80:
                     best_match_score = score
