@@ -101,7 +101,8 @@ The bot should connect to Slack via Socket Mode and indicate it's listening for 
 
 ---
 
-## ➕ Adding New Services: It's a Breeze! 🌬️
+## ➕ Adding New Services: It's a Breeze! 
+
 Expanding the bot's knowledge base with new services is incredibly simple and requires no code changes:
 
 1. *Create a Markdown File:* Just add a new Markdown file (`.md`) to the docs/ directory. Name it logically after your new service (e.g., `new-service-name.md`).
