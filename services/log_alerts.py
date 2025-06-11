@@ -2,7 +2,7 @@ import os
 import re
 
 # --- Constants ---
-LOG_ALERTS_WIKI_BASE_URL = "[https://github.ibm.com/nettools/log-alerts/blob/develop/README.md](https://github.ibm.com/nettools/log-alerts/blob/develop/README.md)"
+LOG_ALERTS_WIKI_BASE_URL = "https://github.ibm.com/nettools/log-alerts/blob/develop/README.md"
 LOG_ALERTS_BUTTON_ACTION_ID_BASE = "log_alerts_topic_query_button"
 
 # --- Helper function to slugify text ---
@@ -69,6 +69,7 @@ class LogAlertsKnowledgeBase:
 def get_log_alerts_help_blocks(user_id, section_titles):
     """
     Generates the Block Kit message for log-alerts help with interactive buttons.
+    Returns: (blocks, fallback_text, attachment_color)
     """
     topic_buttons = []
     for title in section_titles:
@@ -88,7 +89,8 @@ def get_log_alerts_help_blocks(user_id, section_titles):
             "type": "section",
             "text": {
                 "type": "mrkdwn",
-                "text": f"Hey <@{user_id}>! 👋 I'm your **Log Alerts** info bot. 📚 Pick a topic below to get details:"
+                # Bolded "Nettools Log Alerts info bot"
+                "text": f"Hey <@{user_id}>! 👋 I'm your *Nettools Log Alerts info bot*. 📚 Pick a topic below to get details:"
             }
         },
         {
@@ -107,51 +109,53 @@ def get_log_alerts_help_blocks(user_id, section_titles):
         }
     ]
     fallback_text = "Log Alerts Help: Choose a topic or visit the wiki."
-    return blocks, fallback_text
+    attachment_color = "#3AA3E3"  # Blue for general info/help
+    return blocks, fallback_text, attachment_color
 
-def get_log_alerts_answer_text(query, user_id, knowledge_base_instance):
+def get_log_alerts_answer_blocks(query, user_id, knowledge_base_instance):
     """
-    Processes a text-based log-alerts query and returns the formatted response.
+    Processes a log-alerts query and returns Block Kit for the formatted response.
+    Returns: (blocks, fallback_text, attachment_color)
     """
     answer = knowledge_base_instance.get_answer_for_query(query)
+    
+    response_text_mrkdwn = "" 
+    fallback_text = "" 
+    attachment_color = ""
 
     if answer:
-        # REMOVED outer triple backticks. Slack will now interpret Markdown within 'answer'.
         if len(answer) > 3500: # Slack's message character limit is 4000, 3500 for safety
             answer = answer[:3500] + "...\n\n_Answer truncated. See full README._"
-        return (
-            f"Here's what I found for '{query}', <@{user_id}>: \n\n"
-            f"{answer}\n\n" # Content is inserted directly
+        
+        response_text_mrkdwn = (
+            # Extra \n added here for the separate line
+            f"*Here's what I found for _'{query}'_, <@{user_id}>:*\n\n"
+            f"{answer}\n\n"
             f"Hope this helps! 😊"
         )
+        fallback_text = f"Answer for '{query}': {answer[:100]}..." 
+        attachment_color = "#36a64f"  # Green for success
+
     else:
         available_topics_list = ", ".join([f"`{title}`" for title in knowledge_base_instance.section_titles])
-        return (
-            f"Hmm, <@{user_id}>, I couldn't find info for '{query}'. 🤔 Maybe try rephrasing or pick from these topics: {available_topics_list}. \n\n"
+        response_text_mrkdwn = (
+            # Extra \n added here for the separate line
+            f"*Hmm, <@{user_id}>, I couldn't find info for _'{query}'_. 🤔*\n\n"
+            f"Maybe try rephrasing or pick from these topics: {available_topics_list}. \n"
             f"Or see the full docs here: 📚 <{LOG_ALERTS_WIKI_BASE_URL}|Log Alerts README on GitHub>\n\n"
             f"Let's try again! ✨"
         )
+        fallback_text = f"No info found for '{query}'. Available topics: {available_topics_list}." 
+        attachment_color = "#FFA500" # Orange for warning/not found
 
-def process_log_alerts_button_query(selected_query, user_id, knowledge_base_instance):
-    """
-    Processes a log-alerts query initiated by a button click and returns the formatted response.
-    """
-    answer = knowledge_base_instance.get_answer_for_query(selected_query)
+    return [
+        {"type": "section", "text": {"type": "mrkdwn", "text": response_text_mrkdwn}}
+    ], fallback_text, attachment_color
 
-    if answer:
-        # REMOVED outer triple backticks. Slack will now interpret Markdown within 'answer'.
-        if len(answer) > 3500:
-            answer = answer[:3500] + "...\n\n_Answer truncated. See full README._"
-        return (
-            f"Here's what I found for '{selected_query}', <@{user_id}>: \n\n"
-            f"{answer}\n\n" # Content is inserted directly
-            f"Hope this helps! 😊"
-        )
-    else:
-        available_topics_list = ", ".join([f"`{title}`" for title in knowledge_base_instance.section_titles])
-        return (
-            f"Hmm, <@{user_id}>, I couldn't find info for '{selected_query}'. 🤔\n"
-            f"Maybe try rephrasing or pick from these topics: {available_topics_list}. \n"
-            f"🔗 <{LOG_ALERTS_WIKI_BASE_URL}|Log Alerts README>\n\n"
-            f"Let's try again! ✨"
-        )
+def process_log_alerts_button_query_blocks(selected_query, user_id, knowledge_base_instance):
+    """
+    Processes a log-alerts query initiated by a button click and returns Block Kit for the formatted response.
+    Returns: (blocks, fallback_text, attachment_color)
+    """
+    # This directly calls get_log_alerts_answer_blocks as it handles both success/fail logic
+    return get_log_alerts_answer_blocks(selected_query, user_id, knowledge_base_instance)

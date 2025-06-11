@@ -121,63 +121,65 @@ def handle_all_messages(message, say):
 
         if not query or query.lower() == "help":
             print("DEBUG: Log-alerts help requested. Delegating to services.log_alerts.")
-            # Call the new function in services/log_alerts.py to get blocks
-            blocks, fallback_text = services.log_alerts.get_log_alerts_help_blocks(
+            blocks, fallback_text, color = services.log_alerts.get_log_alerts_help_blocks( # Get color
                 user_id=user_id,
                 section_titles=log_alerts_kb_instance.section_titles
             )
-            say(text=fallback_text, blocks=blocks)
+            response_blocks = [{"type": "divider"}] + blocks
+            # Pass attachments with the color
+            say(text=fallback_text, blocks=response_blocks, attachments=[{"color": color}]) 
             return
         
         print(f"DEBUG: Log-alerts query: '{query}'. Delegating to services.log_alerts.")
-        # Call function in services/log_alerts.py to get the answer text
-        response_text = services.log_alerts.get_log_alerts_answer_text(
+        blocks, fallback_text, color = services.log_alerts.get_log_alerts_answer_blocks( # Get color
             query=query,
             user_id=user_id,
             knowledge_base_instance=log_alerts_kb_instance
         )
-        say(response_text)
+        response_blocks = [{"type": "divider"}] + blocks
+        # Pass attachments with the color
+        say(text=fallback_text, blocks=response_blocks, attachments=[{"color": color}]) 
     else:
         print("DEBUG: Unrecognized command.")
-        if is_direct_mention or is_dedicated_channel:
-            say(
-                f"👋 Hey <@{user_id}>! I'm Nettools Bot, here to help. 🤖\n\n"
-                f"I can:\n"
-                f"• Set reminders: Type `remind help` to see commands. ⏰\n"
-                f"• Give `log-alerts` info: Type `log-alerts help` for clickable topics. 📚\n\n"
-                f"What can I do for you? ✨"
-            )
-        else:
-            print("DEBUG: Unrecognized command, but not in dedicated channel or direct mention, so no response sent.")
+        general_help_text = (
+            f"👋 Hey <@{user_id}>! I'm your *Nettools Bot*, here to help. 🤖\n\n" # Bolded bot name
+            f"I can:\n"
+            f"• Set reminders: Type `remind help` to see commands. ⏰\n"
+            f"• Give `log-alerts` info: Type `log-alerts help` for clickable topics. 📚\n\n"
+            f"What can I do for you? ✨"
+        )
+        general_help_blocks = [
+            {"type": "divider"},
+            {"type": "section", "text": {"type": "mrkdwn", "text": general_help_text}}
+        ]
+        # Use a consistent info color for general help
+        say(text="Nettools Bot Help", blocks=general_help_blocks, attachments=[{"color": "#3AA3E3"}]) 
 
     print(f"--- DEBUG: Finished processing message ---")
 
 
 # --- New Action Listener for Log Alerts Buttons ---
-# The @app.action decorator listens for any action_id starting with LOG_ALERTS_BUTTON_ACTION_ID_BASE
-# This allows us to have unique action_ids for each button, but still catch them all with one listener.
 @app.action(re.compile(f"^{re.escape(services.log_alerts.LOG_ALERTS_BUTTON_ACTION_ID_BASE)}.*"))
 def handle_log_alerts_button_click(ack, body, say, logger):
-    # Acknowledge the action immediately to prevent Slack from showing "App is thinking..."
     ack() 
 
     user_id = body["user"]["id"]
     channel_id = body["channel"]["id"]
     
-    # Extract the value from the clicked button
     selected_query = body["actions"][0]["value"] 
 
     logger.info(f"User <@{user_id}> clicked button for query: '{selected_query}' in channel {channel_id}")
 
-    # Call function in services/log_alerts.py to process the button click and get response text
-    response_text = services.log_alerts.process_log_alerts_button_query(
+    blocks, fallback_text, color = services.log_alerts.process_log_alerts_button_query_blocks( # Get color
         selected_query=selected_query,
         user_id=user_id,
         knowledge_base_instance=log_alerts_kb_instance
     )
     
-    # Respond in the same channel where the button was clicked
-    say(channel=channel_id, text=response_text)
+    response_blocks = [{"type": "divider"}] + blocks
+    
+    # Pass attachments with the color
+    say(channel=channel_id, text=fallback_text, blocks=response_blocks, attachments=[{"color": color}])
 
 
 # --- Main Entrypoint ---
