@@ -38,33 +38,41 @@ Follow these steps to get the NetTools Helper Bot up and running in your Slack w
 
 ### 2. ⬇️ Clone the Repository
 
-```bash
+```
+bash
 git clone <your-repository-url>
 cd nettools-bot # Or navigate to your project directory
 ```
 
 ### 3. 🐍 Set up a Virtual Environment (Recommended)
 
-```python3 -m venv venv
+```
+python3 -m venv venv
 source venv/bin/activate # On Windows: .\venv\Scripts\activate
 ```
 
 ### 4. 📦 Install Dependencies
 
 Ensure you have a `requirements.txt` file. If not, create one with the following content and then install:
-```slack_bolt
+
+```
+slack_bolt
 python-dotenv
 fuzzywuzzy
 python-Levenshtein # Optional, but recommended for faster fuzzywuzzy
 ```
+
 Then install:
-```pip install -r requirements.txt
+
+```
+pip install -r requirements.txt
 ```
 
 ### 5. 🔑 Configure Environment Variables
 
 Create a `.env` file in the root directory of your project with your Slack API tokens and secrets:
-```SLACK_BOT_TOKEN=xoxb-YOUR_BOT_TOKEN
+```
+SLACK_BOT_TOKEN=xoxb-YOUR_BOT_TOKEN
 SLACK_APP_TOKEN=xapp-YOUR_APP_TOKEN
 SLACK_SIGNING_SECRET=YOUR_SIGNING_SECRET
 ```
