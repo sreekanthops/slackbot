@@ -17,6 +17,10 @@ SLACK_BOT_TOKEN = os.environ.get("SLACK_BOT_TOKEN")
 SLACK_APP_TOKEN = os.environ.get("SLACK_APP_TOKEN")
 NETTOOLS_BOT_CHANNEL_ID = os.environ.get("NETTOOLS_BOT_CHANNEL_ID")
 
+# --- DEBUG: Print the loaded channel ID at startup ---
+print(f"DEBUG: Loaded NETTOOLS_BOT_CHANNEL_ID from .env: '{NETTOOLS_BOT_CHANNEL_ID}'")
+
+
 # --- Bot Initialization ---
 app = App(token=SLACK_BOT_TOKEN)
 
@@ -29,25 +33,17 @@ log_alerts_kb_instance = services.log_alerts.LogAlertsKnowledgeBase(LOG_ALERTS_R
 
 # --- Slack Event Handler for app_mention (to silence unhandled warnings) ---
 @app.event("app_mention")
-def handle_app_mention_events_redirect(event, say, logger): # Use 'event' as the payload name
-    # 'event' here is the dictionary representing the app_mention event payload
-    # It contains 'channel', 'user', 'text', etc.
+def handle_app_mention_events_redirect(event, say, logger):
     logger.info(f"Received app_mention event for redirect: {event}")
-    
-    # Ensure the 'event' payload itself is not None, which would be very unusual
     if event is None:
         logger.error("handle_app_mention_events_redirect received a None 'event' payload.")
         return
-
-    # Pass the 'event' dictionary (which is the actual message payload for app_mention)
-    # as the 'message' argument to handle_all_messages.
     handle_all_messages(message=event, say=say)
 
 
 # --- Slack Event Handler: "message" event for all messages ---
 @app.event("message")
 def handle_all_messages(message, say):
-    # CRITICAL: Add a check to ensure 'message' is a dictionary and not None
     if not isinstance(message, dict):
         print(f"ERROR: handle_all_messages received unexpected 'message' type: {type(message)}. Content: {message}")
         print("This often means the event payload was not a dictionary, or was None.")
@@ -55,13 +51,19 @@ def handle_all_messages(message, say):
 
     channel_id = message["channel"]
     user_id = message["user"]
-    text_raw = message["text"] # The raw text of the message
+    text_raw = message["text"]
 
     print(f"\n--- DEBUG: Received message ---")
     print(f"Channel ID: {channel_id}")
     print(f"User ID: {user_id}")
     print(f"Raw Text: '{text_raw}'")
-    print(f"Message Body (type {type(message)}): {message}") # Print type as well
+    print(f"Message Body (type {type(message)}): {message}")
+
+    # --- DEBUG: Channel ID Comparison ---
+    print(f"DEBUG: Incoming Message Channel ID from event: '{channel_id}'")
+    print(f"DEBUG: Configured NETTOOLS_BOT_CHANNEL_ID from .env: '{NETTOOLS_BOT_CHANNEL_ID}'")
+    print(f"DEBUG: Do the IDs match? {channel_id == NETTOOLS_BOT_CHANNEL_ID}")
+    # --- END DEBUG ---
 
     # Skip messages from bots to prevent loops
     if "bot_id" in message and message["bot_id"] is not None:
@@ -71,11 +73,11 @@ def handle_all_messages(message, say):
     # Get the bot's user ID dynamically to check for mentions
     try:
         bot_user_id = app.client.auth_test()["user_id"]
-        bot_mention = f"<@{bot_user_id}>" # Fixed potential typo if it was user_user_id
+        bot_mention = f"<@{bot_user_id}>"
         print(f"DEBUG: Bot User ID: {bot_user_id}, Bot Mention String: '{bot_mention}'")
     except Exception as e:
         print(f"Error getting bot user ID: {e}. Cannot determine mentions.")
-        return # Cannot proceed if we can't get bot ID
+        return
 
     # Determine if the message is a direct mention or from the dedicated channel
     is_direct_mention = bot_mention in text_raw
@@ -145,7 +147,7 @@ def handle_all_messages(message, say):
             say(
                 f"Sorry <@{user_id}>, I didn’t quite get that. "
                 "I can help with reminders or tell you about `log-alerts`. "
-                f"Type `remind help` or `log-alerts help` for more info. 🤖"
+                "Type `remind help` or `log-alerts help` for more info. 🤖"
             )
         else:
             print("DEBUG: Unrecognized command, but not in dedicated channel or direct mention, so no response sent.")
