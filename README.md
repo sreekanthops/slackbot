@@ -1,4 +1,4 @@
-# 🤖 NetTools Helper Bot ✨
+# 🤖 NetTools Bot ✨
 
 ## 🌟 Overview
 
