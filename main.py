@@ -10,9 +10,10 @@ from dotenv import load_dotenv
 # --- Import modules from services package ---
 import services.reminder
 import services.log_alerts
+import services.metrics_alerts_sm # <--- NEW Import
 
 # --- Constants ---
-# LOG_ALERTS_WIKI_BASE_URL and LOG_ALERTS_BUTTON_ACTION_ID_BASE moved to services/log_alerts.py
+# Moved to service-specific files
 
 # --- Load Environment Variables ---
 load_dotenv()
@@ -33,6 +34,11 @@ services.reminder.initialize_reminder_system(app)
 # --- Initialize Log Alerts Knowledge Base ---
 LOG_ALERTS_README_PATH = os.path.join("docs", "log-alerts-README.md")
 log_alerts_kb_instance = services.log_alerts.LogAlertsKnowledgeBase(LOG_ALERTS_README_PATH)
+
+# --- Initialize Metrics Alerts Self Monitoring Knowledge Base --- <--- NEW
+METRICS_ALERTS_SM_README_PATH = os.path.join("docs", "metrics-alerts-sm-readme.md")
+metrics_alerts_sm_kb_instance = services.metrics_alerts_sm.MetricsAlertsSmKnowledgeBase(METRICS_ALERTS_SM_README_PATH)
+
 
 # --- Slack Event Handler for app_mention (to silence unhandled warnings) ---
 @app.event("app_mention")
@@ -121,38 +127,60 @@ def handle_all_messages(message, say):
 
         if not query or query.lower() == "help":
             print("DEBUG: Log-alerts help requested. Delegating to services.log_alerts.")
-            blocks, fallback_text, color = services.log_alerts.get_log_alerts_help_blocks( # Get color
+            blocks, fallback_text, color = services.log_alerts.get_log_alerts_help_blocks(
                 user_id=user_id,
                 section_titles=log_alerts_kb_instance.section_titles
             )
             response_blocks = [{"type": "divider"}] + blocks
-            # Pass attachments with the color
             say(text=fallback_text, blocks=response_blocks, attachments=[{"color": color}]) 
             return
         
         print(f"DEBUG: Log-alerts query: '{query}'. Delegating to services.log_alerts.")
-        blocks, fallback_text, color = services.log_alerts.get_log_alerts_answer_blocks( # Get color
+        blocks, fallback_text, color = services.log_alerts.get_log_alerts_answer_blocks(
             query=query,
             user_id=user_id,
             knowledge_base_instance=log_alerts_kb_instance
         )
         response_blocks = [{"type": "divider"}] + blocks
-        # Pass attachments with the color
         say(text=fallback_text, blocks=response_blocks, attachments=[{"color": color}]) 
+    # --- NEW: Metrics Alerts Self Monitoring Command ---
+    elif cleaned_text_lower.startswith("metrics-alerts-sm"): # New command prefix
+        print("DEBUG: Detected 'metrics-alerts-sm' command.")
+        query = re.sub(r"^metrics-alerts-sm\s*", "", cleaned_text, flags=re.IGNORECASE).strip()
+
+        if not query or query.lower() == "help":
+            print("DEBUG: Metrics Alerts SM help requested. Delegating to services.metrics_alerts_sm.")
+            blocks, fallback_text, color = services.metrics_alerts_sm.get_metrics_alerts_sm_help_blocks( # Call new service
+                user_id=user_id,
+                section_titles=metrics_alerts_sm_kb_instance.section_titles # Use new KB instance
+            )
+            response_blocks = [{"type": "divider"}] + blocks
+            say(text=fallback_text, blocks=response_blocks, attachments=[{"color": color}]) 
+            return
+        
+        print(f"DEBUG: Metrics Alerts SM query: '{query}'. Delegating to services.metrics_alerts_sm.")
+        blocks, fallback_text, color = services.metrics_alerts_sm.get_metrics_alerts_sm_answer_blocks( # Call new service
+            query=query,
+            user_id=user_id,
+            knowledge_base_instance=metrics_alerts_sm_kb_instance # Use new KB instance
+        )
+        response_blocks = [{"type": "divider"}] + blocks
+        say(text=fallback_text, blocks=response_blocks, attachments=[{"color": color}]) 
+    # --- END NEW ---
     else:
         print("DEBUG: Unrecognized command.")
         general_help_text = (
-            f"👋 Hey <@{user_id}>! I'm your *Nettools Bot*, here to help. 🤖\n\n" # Bolded bot name
+            f"👋 Hey <@{user_id}>! I'm your *Nettools Bot*, here to help. 🤖\n\n"
             f"I can:\n"
             f"• Set reminders: Type `remind help` to see commands. ⏰\n"
-            f"• Give `log-alerts` info: Type `log-alerts help` for clickable topics. 📚\n\n"
+            f"• Give `log-alerts` info: Type `log-alerts help` for clickable topics. 📚\n" # Updated help
+            f"• Give `metrics-alerts-sm` info: Type `metrics-alerts-sm help` for clickable topics. 📊\n\n" # New help
             f"What can I do for you? ✨"
         )
         general_help_blocks = [
             {"type": "divider"},
             {"type": "section", "text": {"type": "mrkdwn", "text": general_help_text}}
         ]
-        # Use a consistent info color for general help
         say(text="Nettools Bot Help", blocks=general_help_blocks, attachments=[{"color": "#3AA3E3"}]) 
 
     print(f"--- DEBUG: Finished processing message ---")
@@ -170,16 +198,37 @@ def handle_log_alerts_button_click(ack, body, say, logger):
 
     logger.info(f"User <@{user_id}> clicked button for query: '{selected_query}' in channel {channel_id}")
 
-    blocks, fallback_text, color = services.log_alerts.process_log_alerts_button_query_blocks( # Get color
+    blocks, fallback_text, color = services.log_alerts.process_log_alerts_button_query_blocks(
         selected_query=selected_query,
         user_id=user_id,
         knowledge_base_instance=log_alerts_kb_instance
     )
     
     response_blocks = [{"type": "divider"}] + blocks
-    
-    # Pass attachments with the color
     say(channel=channel_id, text=fallback_text, blocks=response_blocks, attachments=[{"color": color}])
+
+
+# --- NEW: Action Listener for Metrics Alerts Self Monitoring Buttons ---
+@app.action(re.compile(f"^{re.escape(services.metrics_alerts_sm.METRICS_ALERTS_SM_BUTTON_ACTION_ID_BASE)}.*")) # New action ID regex
+def handle_metrics_alerts_sm_button_click(ack, body, say, logger):
+    ack() 
+
+    user_id = body["user"]["id"]
+    channel_id = body["channel"]["id"]
+    
+    selected_query = body["actions"][0]["value"] 
+
+    logger.info(f"User <@{user_id}> clicked Metrics Alerts SM button for query: '{selected_query}' in channel {channel_id}")
+
+    blocks, fallback_text, color = services.metrics_alerts_sm.process_metrics_alerts_sm_button_query_blocks( # Call new service
+        selected_query=selected_query,
+        user_id=user_id,
+        knowledge_base_instance=metrics_alerts_sm_kb_instance # Use new KB instance
+    )
+    
+    response_blocks = [{"type": "divider"}] + blocks
+    say(channel=channel_id, text=fallback_text, blocks=response_blocks, attachments=[{"color": color}])
+# --- END NEW ---
 
 
 # --- Main Entrypoint ---
