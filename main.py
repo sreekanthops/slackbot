@@ -12,21 +12,7 @@ import services.reminder
 import services.log_alerts
 
 # --- Constants ---
-LOG_ALERTS_WIKI_BASE_URL = "https://github.ibm.com/nettools/log-alerts/blob/develop/README.md"
-# Define a BASE action_id for your log-alerts topic buttons
-# Each button will have a unique action_id like "log_alerts_topic_query_button_purpose"
-LOG_ALERTS_BUTTON_ACTION_ID_BASE = "log_alerts_topic_query_button"
-
-# --- Helper function to slugify text for GitHub anchors (still useful for general wiki link) ---
-def slugify(text):
-    """
-    Converts text into a URL-friendly slug.
-    Example: "What is its Purpose?" -> "what-is-its-purpose"
-    """
-    text = text.lower()
-    text = re.sub(r'[^a-z0-9\s-]', '', text)
-    text = re.sub(r'[\s-]+', '-', text).strip('-')
-    return text
+# LOG_ALERTS_WIKI_BASE_URL and LOG_ALERTS_BUTTON_ACTION_ID_BASE moved to services/log_alerts.py
 
 # --- Load Environment Variables ---
 load_dotenv()
@@ -108,7 +94,7 @@ def handle_all_messages(message, say):
         print("DEBUG: Message not for bot (neither dedicated channel nor direct mention). Returning.")
         return
 
-    # If it is the dedicated channel AND the message is just a mention without further text, ignore.
+    # If it is the dedicated channel AND the message is just a bot mention without further text, ignore.
     if is_dedicated_channel and text_raw.strip() == bot_mention:
         print("DEBUG: Message is just a bot mention in dedicated channel. Ignoring.")
         return
@@ -134,88 +120,32 @@ def handle_all_messages(message, say):
         query = re.sub(r"^log-alerts\s*", "", cleaned_text, flags=re.IGNORECASE).strip()
 
         if not query or query.lower() == "help":
-            print("DEBUG: Log-alerts help requested. Displaying interactive buttons.")
-            
-            # Build buttons for each topic, ensuring unique action_ids
-            topic_buttons = []
-            for title in log_alerts_kb_instance.section_titles:
-                # Append a unique identifier to the action_id for each button
-                unique_action_id = f"{LOG_ALERTS_BUTTON_ACTION_ID_BASE}_{slugify(title)}"
-                topic_buttons.append(
-                    {
-                        "type": "button",
-                        "text": {"type": "plain_text", "text": title, "emoji": True},
-                        "style": "primary",
-                        "value": title, # The value sent when the button is clicked
-                        "action_id": unique_action_id # Each button in the same message needs a unique action_id
-                    }
-                )
-
-            # Construct the Block Kit message
-            # Provide a fallback 'text' argument for accessibility and notifications
-            blocks = [
-                {
-                    "type": "section",
-                    "text": {
-                        "type": "mrkdwn",
-                        "text": f"🌟 Hey <@{user_id}>! I'm your dedicated Log Alerts knowledge base. 📚 I can help you understand the `log-alerts` service.\n\n"
-                                f"Click on a topic below to get instant information:"
-                    }
-                },
-                {
-                    "type": "actions",
-                    "block_id": "log_alerts_topic_buttons_block",
-                    "elements": topic_buttons
-                },
-                {
-                    "type": "context",
-                    "elements": [
-                        {
-                            "type": "mrkdwn",
-                            "text": f"💡 Or, explore the full documentation: 🔗 *Log Alerts Wiki:* <{LOG_ALERTS_WIKI_BASE_URL}|README on GitHub>"
-                        }
-                    ]
-                }
-            ]
-            say(
-                text="Log Alerts Help - Click a topic below or visit the wiki.", # Fallback text
-                blocks=blocks
+            print("DEBUG: Log-alerts help requested. Delegating to services.log_alerts.")
+            # Call the new function in services/log_alerts.py to get blocks
+            blocks, fallback_text = services.log_alerts.get_log_alerts_help_blocks(
+                user_id=user_id,
+                section_titles=log_alerts_kb_instance.section_titles
             )
+            say(text=fallback_text, blocks=blocks)
             return
         
-        print(f"DEBUG: Log-alerts query: '{query}'")
-        answer = log_alerts_kb_instance.get_answer_for_query(query)
-
-        if answer:
-            print("DEBUG: Answer found for log-alerts query.")
-            if len(answer) > 3500:
-                answer = answer[:3500] + "...\n\n_Answer truncated. Please check the full README for more._"
-            say(
-                f"🔎 Here's what I found about '{query}' in the `log-alerts` documentation, <@{user_id}>: \n\n"
-                f"```\n{answer}\n```\n\n"
-                f"Hope this insightful information helps you out! 😊"
-            )
-        else:
-            print("DEBUG: No answer found for log-alerts query.")
-            say(
-                f"🤔 Hmm, <@{user_id}>, I couldn't find a relevant section for '{query}'. "
-                "My apologies for not finding a perfect match! 😔\n\n"
-                f"Perhaps try rephrasing your question or ask about specific sections like: "
-                f"{', '.join([f'`{title}`' for title in log_alerts_kb_instance.section_titles])}. \n\n"
-                f"You can also just type `log-alerts` for a list of all available topics. \n"
-                f"🔗 *Full Documentation:* <{LOG_ALERTS_WIKI_BASE_URL}|Log Alerts README>\n\n"
-                f"Please try another topic or query! 💡"
-            )
+        print(f"DEBUG: Log-alerts query: '{query}'. Delegating to services.log_alerts.")
+        # Call function in services/log_alerts.py to get the answer text
+        response_text = services.log_alerts.get_log_alerts_answer_text(
+            query=query,
+            user_id=user_id,
+            knowledge_base_instance=log_alerts_kb_instance
+        )
+        say(response_text)
     else:
         print("DEBUG: Unrecognized command.")
         if is_direct_mention or is_dedicated_channel:
             say(
-                f"👋 Hello <@{user_id}>! I'm your helpful Nettools Bot. "
-                "I specialize in two main areas: reminders and `log-alerts` knowledge. 🤖\n\n"
-                "To get started, try:\n"
-                "• `remind help` for reminder commands ⏰\n"
-                "• `log-alerts help` to get interactive options for documentation queries 📚\n\n"
-                "I'm here to assist you efficiently! ✨"
+                f"👋 Hey <@{user_id}>! I'm Nettools Bot, here to help. 🤖\n\n"
+                f"I can:\n"
+                f"• Set reminders: Type `remind help` to see commands. ⏰\n"
+                f"• Give `log-alerts` info: Type `log-alerts help` for clickable topics. 📚\n\n"
+                f"What can I do for you? ✨"
             )
         else:
             print("DEBUG: Unrecognized command, but not in dedicated channel or direct mention, so no response sent.")
@@ -226,7 +156,7 @@ def handle_all_messages(message, say):
 # --- New Action Listener for Log Alerts Buttons ---
 # The @app.action decorator listens for any action_id starting with LOG_ALERTS_BUTTON_ACTION_ID_BASE
 # This allows us to have unique action_ids for each button, but still catch them all with one listener.
-@app.action(re.compile(f"^{re.escape(LOG_ALERTS_BUTTON_ACTION_ID_BASE)}.*"))
+@app.action(re.compile(f"^{re.escape(services.log_alerts.LOG_ALERTS_BUTTON_ACTION_ID_BASE)}.*"))
 def handle_log_alerts_button_click(ack, body, say, logger):
     # Acknowledge the action immediately to prevent Slack from showing "App is thinking..."
     ack() 
@@ -239,28 +169,15 @@ def handle_log_alerts_button_click(ack, body, say, logger):
 
     logger.info(f"User <@{user_id}> clicked button for query: '{selected_query}' in channel {channel_id}")
 
-    # Now, process this as if the user typed 'log-alerts selected_query'
-    answer = log_alerts_kb_instance.get_answer_for_query(selected_query)
-
-    if answer:
-        if len(answer) > 3500:
-            answer = answer[:3500] + "...\n\n_Answer truncated. Please check the full README for more._"
-        
-        # Respond in the same channel where the button was clicked
-        say(
-            channel=channel_id,
-            text=f"🔎 Here's what I found about '{selected_query}' in the `log-alerts` documentation, <@{user_id}>: \n\n"
-                 f"```\n{answer}\n```\n\n"
-                 f"Hope this insightful information helps you out! 😊"
-        )
-    else:
-        say(
-            channel=channel_id,
-            text=f"🤔 Hmm, <@{user_id}>, I couldn't find a relevant section for '{selected_query}'. "
-                 "My apologies for not finding a perfect match! 😔\n"
-                 f"🔗 *Full Documentation:* <{LOG_ALERTS_WIKI_BASE_URL}|Log Alerts README>\n\n"
-                 f"Please try another topic or query! 💡"
-        )
+    # Call function in services/log_alerts.py to process the button click and get response text
+    response_text = services.log_alerts.process_log_alerts_button_query(
+        selected_query=selected_query,
+        user_id=user_id,
+        knowledge_base_instance=log_alerts_kb_instance
+    )
+    
+    # Respond in the same channel where the button was clicked
+    say(channel=channel_id, text=response_text)
 
 
 # --- Main Entrypoint ---

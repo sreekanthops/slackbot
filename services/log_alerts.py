@@ -1,113 +1,157 @@
-import markdown
-from bs4 import BeautifulSoup
-from fuzzywuzzy import fuzz
+import os
 import re
-import os # Import os for path handling
+
+# --- Constants ---
+LOG_ALERTS_WIKI_BASE_URL = "[https://github.ibm.com/nettools/log-alerts/blob/develop/README.md](https://github.ibm.com/nettools/log-alerts/blob/develop/README.md)"
+LOG_ALERTS_BUTTON_ACTION_ID_BASE = "log_alerts_topic_query_button"
+
+# --- Helper function to slugify text ---
+def slugify(text):
+    """
+    Converts text into a URL-friendly slug.
+    """
+    text = text.lower()
+    text = re.sub(r'[^a-z0-9\s-]', '', text)
+    text = re.sub(r'[\s-]+', '-', text).strip('-')
+    return text
 
 class LogAlertsKnowledgeBase:
-    def __init__(self, readme_file_path): # Constructor now takes the path
-        self.readme_file_path = readme_file_path
-        self.readme_content = self._load_readme_content()
-        if self.readme_content:
-            self.sections = self._parse_readme_into_sections()
-            self.section_titles = list(self.sections.keys())
+    def __init__(self, readme_path):
+        self.readme_path = readme_path
+        self.section_titles = []
+        self._load_section_titles()
+
+    def _load_section_titles(self):
+        """
+        Loads only the section titles from the README, without their content.
+        Content will be fetched on demand by get_answer_for_query.
+        """
+        if not os.path.exists(self.readme_path):
+            print(f"Error: README file not found at {self.readme_path}")
+            return
+
+        with open(self.readme_path, "r", encoding="utf-8") as f:
+            content = f.read()
+
+        headings = re.findall(r"^(#+)\s*(.*)", content, re.MULTILINE)
+        
+        for _, heading_text in headings:
+            self.section_titles.append(heading_text.strip())
+
+    def get_answer_for_query(self, query):
+        """
+        Retrieves the full content for a given section query from the README.
+        """
+        if not os.path.exists(self.readme_path):
+            print(f"Error: README file not found at {self.readme_path}")
+            return None
+
+        with open(self.readme_path, "r", encoding="utf-8") as f:
+            full_readme_content = f.read()
+        
+        escaped_query = re.escape(query.strip())
+
+        pattern = re.compile(
+            rf"(?:^#+\s*{escaped_query}\s*[\r\n]+)([\s\S]*?)(?=^#+\s*|\Z)",
+            re.MULTILINE | re.DOTALL
+        )
+        
+        match = pattern.search(full_readme_content)
+
+        if match:
+            section_content = match.group(1).strip()
+            return section_content
         else:
-            self.sections = {}
-            self.section_titles = []
-            # Print to stderr for errors, stdout for warnings
-            print(f"Warning: Could not load README content from {readme_file_path}. Log-alerts knowledge base will be empty.", file=os.sys.stderr)
-
-
-    def _load_readme_content(self):
-        """Loads the content of the README.md file."""
-        try:
-            with open(self.readme_file_path, 'r', encoding='utf-8') as f:
-                return f.read()
-        except FileNotFoundError:
-            print(f"Error: README file not found at {self.readme_file_path}", file=os.sys.stderr)
-            return None
-        except Exception as e:
-            print(f"Error reading README file at {self.readme_file_path}: {e}", file=os.sys.stderr)
             return None
 
-    def _parse_readme_into_sections(self):
-        """
-        Parses the Markdown README content into a dictionary where keys are
-        section titles and values are their content. Handles both '#' and '=====' headings.
-        """
-        sections = {}
-        # Start with a default section for content before the first heading
-        current_section_title = "Introduction"
-        current_section_content = []
+# --- Functions for log_alerts responses ---
 
-        html = markdown.markdown(self.readme_content)
-        soup = BeautifulSoup(html, 'html.parser')
+def get_log_alerts_help_blocks(user_id, section_titles):
+    """
+    Generates the Block Kit message for log-alerts help with interactive buttons.
+    """
+    topic_buttons = []
+    for title in section_titles:
+        unique_action_id = f"{LOG_ALERTS_BUTTON_ACTION_ID_BASE}_{slugify(title)}"
+        topic_buttons.append(
+            {
+                "type": "button",
+                "text": {"type": "plain_text", "text": title, "emoji": True},
+                "style": "primary",
+                "value": title,
+                "action_id": unique_action_id
+            }
+        )
 
-        elements = list(soup.children)
-        i = 0
-        while i < len(elements):
-            element = elements[i]
+    blocks = [
+        {
+            "type": "section",
+            "text": {
+                "type": "mrkdwn",
+                "text": f"Hey <@{user_id}>! 👋 I'm your **Log Alerts** info bot. 📚 Pick a topic below to get details:"
+            }
+        },
+        {
+            "type": "actions",
+            "block_id": "log_alerts_topic_buttons_block",
+            "elements": topic_buttons
+        },
+        {
+            "type": "context",
+            "elements": [
+                {
+                    "type": "mrkdwn",
+                    "text": f"Want more? Check out the full wiki: 🔗 <{LOG_ALERTS_WIKI_BASE_URL}|Log Alerts README on GitHub>"
+                }
+            ]
+        }
+    ]
+    fallback_text = "Log Alerts Help: Choose a topic or visit the wiki."
+    return blocks, fallback_text
 
-            if element.name in ['h1', 'h2']:
-                if current_section_content:
-                    sections[current_section_title.strip()] = "\n".join(current_section_content).strip()
+def get_log_alerts_answer_text(query, user_id, knowledge_base_instance):
+    """
+    Processes a text-based log-alerts query and returns the formatted response.
+    """
+    answer = knowledge_base_instance.get_answer_for_query(query)
 
-                current_section_title = element.get_text().strip()
-                current_section_content = []
-            else:
-                content_text = str(element)
+    if answer:
+        # REMOVED outer triple backticks. Slack will now interpret Markdown within 'answer'.
+        if len(answer) > 3500: # Slack's message character limit is 4000, 3500 for safety
+            answer = answer[:3500] + "...\n\n_Answer truncated. See full README._"
+        return (
+            f"Here's what I found for '{query}', <@{user_id}>: \n\n"
+            f"{answer}\n\n" # Content is inserted directly
+            f"Hope this helps! 😊"
+        )
+    else:
+        available_topics_list = ", ".join([f"`{title}`" for title in knowledge_base_instance.section_titles])
+        return (
+            f"Hmm, <@{user_id}>, I couldn't find info for '{query}'. 🤔 Maybe try rephrasing or pick from these topics: {available_topics_list}. \n\n"
+            f"Or see the full docs here: 📚 <{LOG_ALERTS_WIKI_BASE_URL}|Log Alerts README on GitHub>\n\n"
+            f"Let's try again! ✨"
+        )
 
-                if element.name == 'pre' and element.code:
-                    current_section_content.append(f"```\n{element.code.get_text().strip()}\n```")
-                else:
-                    cleaned_text = BeautifulSoup(content_text, 'html.parser').get_text().strip()
-                    if cleaned_text:
-                        current_section_content.append(cleaned_text)
-            i += 1
+def process_log_alerts_button_query(selected_query, user_id, knowledge_base_instance):
+    """
+    Processes a log-alerts query initiated by a button click and returns the formatted response.
+    """
+    answer = knowledge_base_instance.get_answer_for_query(selected_query)
 
-        if current_section_content:
-            sections[current_section_title.strip()] = "\n".join(current_section_content).strip()
-
-        cleaned_sections = {}
-        for title, content in sections.items():
-            content = re.sub(r'^-+\s*$', '', content, flags=re.MULTILINE).strip()
-            content = re.sub(r'\n{3,}', '\n\n', content).strip()
-            cleaned_sections[title] = content
-
-        return cleaned_sections
-
-    def get_answer_for_query(self, query, threshold=70):
-        """
-        Finds the most relevant section in the README based on the query using fuzzy matching.
-        Returns the section content if a good match is found, otherwise None.
-        """
-        if not self.sections:
-            return "The log-alerts documentation could not be loaded. Please check the README file path and content."
-
-        best_match_score = 0
-        best_match_title = None
-
-        for title in self.section_titles:
-            if query.lower() == title.lower():
-                return self.sections[title]
-
-        for title in self.section_titles:
-            score = fuzz.ratio(query.lower(), title.lower())
-            if score > best_match_score:
-                best_match_score = score
-                best_match_title = title
-
-        if best_match_score >= threshold and best_match_title:
-            return self.sections[best_match_title]
-        else:
-            if "docker" in query.lower() or "container" in query.lower():
-                if "Running docker container" in self.sections:
-                    return self.sections["Running docker container"]
-            if "alert configuration" in query.lower() or "kapacitor.conf" in query.lower():
-                if "Important Configuration Information" in self.sections:
-                    return self.sections["Important Configuration Information"]
-
-            return None
-
-# Do NOT initialize log_alerts_kb_instance here. It's done in main.py now.
-# This file defines the class, main.py creates an instance of it.
+    if answer:
+        # REMOVED outer triple backticks. Slack will now interpret Markdown within 'answer'.
+        if len(answer) > 3500:
+            answer = answer[:3500] + "...\n\n_Answer truncated. See full README._"
+        return (
+            f"Here's what I found for '{selected_query}', <@{user_id}>: \n\n"
+            f"{answer}\n\n" # Content is inserted directly
+            f"Hope this helps! 😊"
+        )
+    else:
+        available_topics_list = ", ".join([f"`{title}`" for title in knowledge_base_instance.section_titles])
+        return (
+            f"Hmm, <@{user_id}>, I couldn't find info for '{selected_query}'. 🤔\n"
+            f"Maybe try rephrasing or pick from these topics: {available_topics_list}. \n"
+            f"🔗 <{LOG_ALERTS_WIKI_BASE_URL}|Log Alerts README>\n\n"
+            f"Let's try again! ✨"
+        )

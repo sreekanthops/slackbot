@@ -1,16 +1,11 @@
-# log-alerts
 
 # Purpose
-
-
 Log-alert is a  Kapacitor-based service that processes incoming Network Device syslogs and generates alerts which are written back to [tsdb-cluster-data](https://github.ibm.com/nettools/tsdb-cluster-meta). These metrics are used for monitoring and alerting of our platform and services.
 
 # kapacitor-syslog
 This repository contains all of the configuration files, Docker files and Nomad job files needed to run Kapacitor on Oculus.
 
-Important Configuration Information
-=======
-
+# Important Configuration Information
 1. Uses Nomad/Consul Templating to place kapacitor.conf in `/etc/kapacitor/kapacitor.conf`
 2. Just upgraded to 1.4.0 so that we can use live TickScript editing and logging
 3. Under InfluxDB, these point to the 2 Data Nodes: `urls = ["http://influxdb-data-1.service.OCULUS_DC.consul:8086", "http://influxdb-data-1.service.OCULUS_DC.consul:8086"]`
@@ -51,11 +46,9 @@ scratch
 
 # Locations
 
-Explicitly list the location(s) where this service should run.
-
-```
+Explicitly list the locations where this service should run.
 All Datacenters (not core)
-```
+
 # Troubleshooting
 
 List all known failure scenarios and how to investigate and resolve them.
