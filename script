@@ -1,0 +1,17 @@
+git clone --depth=1 --filter=blob:none --sparse https://github.ibm.com/nettools/alerts-api.git
+cd alerts-api
+git sparse-checkout init --cone
+git sparse-checkout set README.md
+cd ..
+mv alerts-api/README.md docs/alerts-api.md
+rm -rf alerts-api
+
+# Repeat for c3po
+git clone --depth=1 --filter=blob:none --sparse https://github.ibm.com/nettools/c3po.git
+cd c3po
+git sparse-checkout init --cone
+git sparse-checkout set README.md
+cd ..
+mv c3po/README.md docs/c3po.md
+rm -rf c3po
+
