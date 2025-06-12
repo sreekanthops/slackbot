@@ -27,6 +27,17 @@ logger.info(f"Loaded NETTOOLS_BOT_CHANNEL_ID from .env: '{NETTOOLS_BOT_CHANNEL_I
 # Initializes your app with your bot token and socket mode handler
 app = App(token=SLACK_BOT_TOKEN)
 
+# --- GLOBAL ADMIN MESSAGE BLOCK (Moved to global scope) ---
+admin_reload_message_block = {
+    "type": "context",
+    "elements": [
+        {
+            "type": "mrkdwn",
+            "text": "💡 *Admin*: Use `reload docs` to update the knowledge base."
+        }
+    ]
+}
+
 # --- Initialize Modular Services ---
 # Pass the Slack app instance to the services so they can access the WebClient
 reminders.initialize_reminder_system(app)
@@ -213,7 +224,6 @@ def general_message_handler(message, say, logger):
             blocks.append(kb_section_header)
 
             # Get the list of actions blocks for all available knowledge base services
-            # This function now returns a list of blocks, not just one.
             kb_service_button_blocks = knowledge_base_service.get_all_services_buttons()
             
             if kb_service_button_blocks:
@@ -228,6 +238,9 @@ def general_message_handler(message, say, logger):
                     }
                 })
             
+            # Add admin message here for general help
+            blocks.append(admin_reload_message_block)
+
             # Add a final "What can I do for you?" type message
             blocks.append({
                 "type": "section",
@@ -254,6 +267,9 @@ def general_message_handler(message, say, logger):
                 logger.info(f"Received help for service: '{matched_service_key}' (original query: '{service_query}').")
                 blocks, fallback_text = knowledge_base_service.get_service_help_blocks(matched_service_key, user_id=user_id)
                 
+                # Add admin message here for specific service help
+                blocks.append(admin_reload_message_block)
+
                 # Add the horizontal divider at the end of the response
                 blocks.append({"type": "divider"})
 
@@ -267,6 +283,7 @@ def general_message_handler(message, say, logger):
                 # Convert this text response to blocks to add the divider
                 response_blocks = [
                     {"type": "section", "text": {"type": "mrkdwn", "text": f"Sorry <@{user_id}>, I don't have information for service related to `{service_query}`. Available services are: {available_services}."}},
+                    admin_reload_message_block, # Add admin message here for unknown service help
                     {"type": "divider"}
                 ]
                 try:
@@ -275,7 +292,7 @@ def general_message_handler(message, say, logger):
                     logger.error(f"Error sending unknown service help message: {e}")
         return
 
-    # --- NEW: Handle "services" or "service" command to list KB services ---
+    # --- Handle "services" or "service" command to list KB services ---
     if cleaned_text_lower == "services" or cleaned_text_lower == "service":
         logger.info("Received 'services' command. Displaying available KB services.")
 
@@ -303,6 +320,9 @@ def general_message_handler(message, say, logger):
                 }
             })
         
+        # Add admin message here for 'services' command
+        all_blocks.append(admin_reload_message_block)
+
         # Add the horizontal divider at the end
         all_blocks.append({"type": "divider"})
 
@@ -310,6 +330,25 @@ def general_message_handler(message, say, logger):
             say(text="Available Services", blocks=all_blocks)
         except Exception as e:
             logger.error(f"Error sending 'services' command response: {e}")
+        return
+
+    # --- NEW: Handle "reload docs" command for admin
+    if cleaned_text_lower == "reload docs":
+        logger.info(f"Admin command 'reload docs' received from <@{user_id}>. Reloading knowledge base.")
+        try:
+            knowledge_base_service.initialize_knowledge_base_system()
+            response_blocks = [
+                {"type": "section", "text": {"type": "mrkdwn", "text": "✅ Knowledge base reloaded successfully!"}},
+                {"type": "divider"}
+            ]
+            say(blocks=response_blocks)
+        except Exception as e:
+            logger.error(f"Error reloading knowledge base: {e}")
+            response_blocks = [
+                {"type": "section", "text": {"type": "mrkdwn", "text": f"❌ Failed to reload knowledge base. Error: {e}"}},
+                {"type": "divider"}
+            ]
+            say(blocks=response_blocks)
         return
 
 
@@ -320,6 +359,8 @@ def general_message_handler(message, say, logger):
             cleaned_text, user_id
         )
         if processed:
+            # Add admin message here for KB query responses
+            blocks.append(admin_reload_message_block)
             # Add the horizontal divider at the end of the response
             blocks.append({"type": "divider"})
             try:
@@ -379,6 +420,9 @@ def handle_kb_button_click(ack, body, say, logger):
         service_name, selected_query, user_id
     )
     
+    # Add admin message here for KB button click responses
+    blocks.append(admin_reload_message_block)
+
     # Add the horizontal divider at the end of the response
     blocks.append({"type": "divider"})
 
@@ -411,6 +455,9 @@ def handle_service_help_button_click(ack, body, say, logger):
     # Use the existing get_service_help_blocks to display help and topic buttons for this service
     blocks, fallback_text = knowledge_base_service.get_service_help_blocks(service_key, user_id)
     
+    # Add admin message here for top-level service help button responses
+    blocks.append(admin_reload_message_block)
+
     # Add the horizontal divider at the end of the response
     blocks.append({"type": "divider"})
 
