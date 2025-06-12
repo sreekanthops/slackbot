@@ -4,9 +4,9 @@ import logging
 from collections import defaultdict
 from urllib.parse import quote
 from fuzzywuzzy import fuzz, process
+import glob # Needed for file discovery
 
 # Ensure the logger for this module is configured.
-# You'll typically set the level in your main application's logging configuration.
 logger = logging.getLogger(__name__)
 
 # --- Global State for Knowledge Base (only within this module) ---
@@ -18,12 +18,14 @@ DOCS_DIR = "docs" # Path relative to the main bot directory
 
 # Base URL for the GitHub repository, where services READMEs are expected to live.
 # The {repo_name} placeholder will now use the mapped repository name.
+# IMPORTANT: Adjust this to your actual GitHub URL structure.
 GITHUB_REPO_BASE_URL_PATTERN = "https://github.ibm.com/nettools/{repo_name}/blob/develop"
 
 # --- MAPPING FOR GITHUB REPOSITORY NAMES ---
 # This dictionary maps the local service key (from filename) to the actual GitHub repo name.
 # Add entries here ONLY for services where the .md filename is different from the GitHub repo name.
 # If the .md filename is the same as the GitHub repo name, you DO NOT need to add it here.
+# IMPORTANT: Adjust these mappings to your actual repository names.
 GITHUB_REPO_NAME_MAPPING = {
     "metrics-alerts-sm": "metrics-alerts-self-monitoring", # Example: maps 'metrics-alerts-sm.md' to 'metrics-alerts-self-monitoring' repo
     "vun-ticket": "vulnerability-ticket-repo", # Assuming 'vun-ticket.md' maps to 'vulnerability-ticket-repo' repo
@@ -33,6 +35,7 @@ GITHUB_REPO_NAME_MAPPING = {
 # --- MAPPING FOR DISPLAY NAMES ---
 # This dictionary maps the internal service key (from filename) to a user-friendly display name.
 # This name will be used in bot responses.
+# IMPORTANT: Adjust these display names as needed.
 SERVICE_DISPLAY_NAMES = {
     "metrics-alerts-sm": "Metrics Alerts Self Monitoring",
     "log-alerts": "Log Alerts",
@@ -257,8 +260,8 @@ class KnowledgeBaseCore:
                 })
             else:
                 # If nothing found, provide the help blocks for the service
-                blocks, fallback_text = self.get_help_blocks(user_id)
-                blocks.insert(0, {
+                blocks, fallback_text = self.get_help_blocks(user_id) # get_help_blocks now returns a list of blocks
+                blocks.insert(0, { # Insert this introductory message at the beginning of the list of blocks
                     "type": "section",
                     "text": {
                         "type": "mrkdwn",
@@ -280,16 +283,16 @@ class KnowledgeBaseCore:
             "text": {
                 "type": "mrkdwn",
                 "text": f"👋 Hey <@{user_id}>! Here's what I can tell you about *{self.display_name}*:\n"
-                        f"Click a button below for quick info or type `{self.service_name.replace('-', ' ')} <topic>`.\n\n"
-                        f"To view the full wiki: <{full_wiki_url}|{self.display_name} Full Wiki>"
+                                f"Click a button below for quick info or type `{self.service_name.replace('-', ' ')} <topic>`.\n\n"
+                                f"To view the full wiki: <{full_wiki_url}|{self.display_name} Full Wiki>"
             }
         }
+        
+        all_blocks_to_return = [initial_message_block]
 
-        # Actions block for buttons
-        actions_block = {
-            "type": "actions",
-            "elements": []
-        }
+        # Break buttons into multiple action blocks (max 5 per block)
+        current_actions_block_elements = []
+        max_buttons_per_block = 5
 
         # Add buttons for all sections found from H1 or H2 headings, preserving order
         for section_key in self.section_order:
@@ -300,19 +303,26 @@ class KnowledgeBaseCore:
             if len(button_text) > 75:
                 button_text = button_text[:72] + "..."
 
-            actions_block["elements"].append({
+            button_element = {
                 "type": "button",
                 "text": {"type": "plain_text", "text": button_text, "emoji": True},
                 "value": section_key, # The value is the normalized key for lookup
                 "style": "primary",
                 "action_id": f"{self.service_name}_topic_query_button_{section_key.replace('-', '_')}" # Action ID uses underscores
-            })
+            }
+            
+            current_actions_block_elements.append(button_element)
 
-        blocks = [initial_message_block]
-        if actions_block["elements"]: # Only add actions block if there are buttons
-            blocks.append(actions_block)
+            # If the current block has 5 elements, finalize it and start a new one
+            if len(current_actions_block_elements) == max_buttons_per_block:
+                all_blocks_to_return.append({"type": "actions", "elements": current_actions_block_elements})
+                current_actions_block_elements = [] # Reset for the next block
 
-        return blocks, fallback_text
+        # Add any remaining buttons in the last (potentially not full) block
+        if current_actions_block_elements:
+            all_blocks_to_return.append({"type": "actions", "elements": current_actions_block_elements})
+
+        return all_blocks_to_return, fallback_text
 
 # --- Module-Level Initialization and Public Functions ---
 
@@ -341,6 +351,7 @@ def initialize_knowledge_base_system():
             base_github_url_for_kb = GITHUB_REPO_BASE_URL_PATTERN.format(repo_name=actual_github_repo_name)
 
             # Populate normalized_service_names for fuzzy matching
+            # Add exact key and space-separated version
             normalized_service_names[service_name_key] = service_name_key
             normalized_service_names[service_name_key.replace('-', ' ')] = service_name_key
             # Add specific aliases (e.g., short forms, common misspellings) that map to the service_name_key
@@ -378,6 +389,7 @@ def find_matching_service(query):
     """
     choices = list(normalized_service_names.keys())
 
+    # Use token_set_ratio for better partial matches, with a reasonable cutoff
     best_match_tuple = process.extractOne(query, choices, scorer=fuzz.token_set_ratio, score_cutoff=75)
 
     if best_match_tuple:
@@ -391,11 +403,13 @@ def get_service_help_blocks(service_key, user_id):
     """
     if service_key not in loaded_knowledge_bases:
         logger.error(f"Attempted to get help for unknown service: {service_key}")
-        # The first element is the blocks, the second is the fallback text.
         return [{"type": "section", "text": {"type": "mrkdwn", "text": f"Sorry, I don't have help information for service: {service_key.replace('-', ' ')}."}}], "Service not found."
 
     kb_instance = loaded_knowledge_bases[service_key]
-    return kb_instance.get_help_blocks(user_id)
+    # get_help_blocks now returns a list of blocks
+    blocks_list, fallback_text = kb_instance.get_help_blocks(user_id)
+    return blocks_list, fallback_text
+
 
 def get_answer_blocks(service_key, query, user_id):
     """
@@ -421,11 +435,18 @@ def process_query_command(cleaned_text, user_id):
     best_match_length = 0
     potential_service_key = None
 
+    # Iterate through all normalized service names to find the best starting match
     for user_friendly_name, actual_service_key in normalized_service_names.items():
+        # Check if the cleaned_text starts with a known service name (case-insensitive)
         if cleaned_text.lower().startswith(user_friendly_name):
+            # Ensure it's a full word match or followed by a space
             if len(cleaned_text.lower()) == len(user_friendly_name) or \
                (len(cleaned_text.lower()) > len(user_friendly_name) and cleaned_text.lower()[len(user_friendly_name)] == ' '):
+                
+                # Use fuzzy logic for the match, but only for the prefix
                 score = fuzz.token_set_ratio(user_friendly_name, cleaned_text.lower()[:len(user_friendly_name) + (1 if len(cleaned_text.lower()) > len(user_friendly_name) else 0)])
+                
+                # A score of 80 or more is a good confidence match for a service name
                 if score > best_match_score and score >= 80:
                     best_match_score = score
                     best_match_length = len(user_friendly_name)
@@ -433,15 +454,20 @@ def process_query_command(cleaned_text, user_id):
 
     if potential_service_key:
         detected_service_key = potential_service_key
+        # Extract the part of the query after the service name
         remaining_query = cleaned_text[best_match_length:].strip()
         logger.info(f"Detected service '{detected_service_key}' with remaining query: '{remaining_query}'")
 
-        kb_instance = loaded_knowledge_bases[detected_service_key]
+        kb_instance = loaded_knowledge_bases.get(detected_service_key) # Use .get() for safety
+        if not kb_instance: # Should not happen if detected_service_key comes from loaded_knowledge_bases
+            logger.error(f"Knowledge base instance not found for detected key: {detected_service_key}")
+            return False, None, None
 
         if not remaining_query:
             logger.info(f"Only service name '{detected_service_key}' provided. Showing help with buttons.")
-            blocks, fallback_text = kb_instance.get_help_blocks(user_id=user_id)
-            return True, blocks, fallback_text
+            # get_help_blocks now returns a list of blocks
+            blocks_list, fallback_text = kb_instance.get_help_blocks(user_id=user_id) 
+            return True, blocks_list, fallback_text
         else:
             logger.info(f"Processing query '{remaining_query}' for service: '{detected_service_key}'.")
             blocks, fallback_text = kb_instance.get_answer_blocks(
@@ -468,3 +494,48 @@ def get_available_service_names():
     Returns a list of all loaded service keys (e.g., 'log-alerts').
     """
     return list(loaded_knowledge_bases.keys())
+
+def get_all_services_buttons():
+    """
+    Generates a LIST of actions blocks with buttons for all loaded knowledge base services.
+    Each actions block will contain a maximum of 5 buttons to prevent Slack's "+X more" behavior.
+    Returns a list of actions block dictionaries, or an empty list if no services are loaded.
+    """
+    if not loaded_knowledge_bases:
+        logger.warning("No knowledge bases loaded, cannot generate service buttons.")
+        return []
+
+    all_action_blocks = []
+    current_actions_block_elements = [] # Accumulates elements for the current actions block
+    max_buttons_per_block = 5 # Slack's recommended max for a single actions block row for optimal display
+
+    # Sort services by their display name for a consistent order
+    sorted_service_keys = sorted(loaded_knowledge_bases.keys(), key=lambda k: loaded_knowledge_bases[k].display_name)
+
+    for service_key in sorted_service_keys:
+        kb_instance = loaded_knowledge_bases[service_key]
+        button_text = kb_instance.display_name # Use the user-friendly display name
+
+        if len(button_text) > 75: # Slack button text limit
+            button_text = button_text[:72] + "..."
+
+        button_element = {
+            "type": "button",
+            "text": {"type": "plain_text", "text": button_text, "emoji": True},
+            "value": service_key, # Value will be the service_key (e.g., "log-alerts")
+            "style": "primary", # Make them primary buttons
+            "action_id": f"service_help_button_{service_key.replace('-', '_')}" # Unique action_id
+        }
+
+        current_actions_block_elements.append(button_element)
+
+        # If the current block has 5 elements, or if this is the last button, finalize the current block
+        if len(current_actions_block_elements) == max_buttons_per_block:
+            all_action_blocks.append({"type": "actions", "elements": current_actions_block_elements})
+            current_actions_block_elements = [] # Reset for the next block
+
+    # Add any remaining buttons in the last (potentially not full) block
+    if current_actions_block_elements:
+        all_action_blocks.append({"type": "actions", "elements": current_actions_block_elements})
+    
+    return all_action_blocks

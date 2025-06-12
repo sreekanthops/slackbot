@@ -1,7 +1,6 @@
-# C3PO
 # Purpose
 
-This service purpose in Oculus is to take in 3rd party application alerts, such as Appneta, Kentik and Thousand Eyes, and transform them in to alerts to be sent to the Alerts-API.
+service purpose in Oculus is to take in 3rd party application alerts, such as Appneta, Kentik and Thousand Eyes, and transform them in to alerts to be sent to the Alerts-API.
 
 # Dependencies
 
