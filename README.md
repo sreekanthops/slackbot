@@ -216,9 +216,10 @@ The bot parses Markdown files (`.md`) located within the `docs/` directory. For 
     * Ensure the bot is invited to the channel you are testing in.
     * Review your Slack App's "Event Subscriptions" (for `app_mention` and `message.channels` if using direct queries) and "Socket Mode" settings in the Slack API dashboard.
 
+## ⚠️ Restrictions
+* **Only Allowed channels:** Currently, This bot is restricted to `nettools_bot` channel for securtiy reasons. 
+  
 ## ⚠️ Limitations
-
-* **Channel Specificity for Direct Queries:** Currently, direct queries without an explicit bot mention are primarily set up to listen and respond within the `#nettools_bot` channel. Tagged mentions (`@nettools_bot ...`) will work in any channel the bot is invited to.
 * **Heading Level for Buttons:** The bot currently generates clickable buttons only for H1 (`#`) and H2 (`##`) headings within your Markdown files.
 
 ## 🤝 Contributing
