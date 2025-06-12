@@ -275,6 +275,44 @@ def general_message_handler(message, say, logger):
                     logger.error(f"Error sending unknown service help message: {e}")
         return
 
+    # --- NEW: Handle "services" or "service" command to list KB services ---
+    if cleaned_text_lower == "services" or cleaned_text_lower == "service":
+        logger.info("Received 'services' command. Displaying available KB services.")
+
+        intro_block = {
+            "type": "section",
+            "text": {
+                "type": "mrkdwn",
+                "text": "📚 *Here are the Knowledge Base Services I can help with:*\n"
+                        "Click a button below to explore their documentation."
+            }
+        }
+        
+        all_blocks = [intro_block]
+        
+        # Get the buttons for all services
+        service_buttons_blocks = knowledge_base_service.get_all_services_buttons()
+        if service_buttons_blocks:
+            all_blocks.extend(service_buttons_blocks)
+        else:
+            all_blocks.append({
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": "_(No knowledge base services currently available. Please ensure .md files exist in your `docs/` directory.)_"
+                }
+            })
+        
+        # Add the horizontal divider at the end
+        all_blocks.append({"type": "divider"})
+
+        try:
+            say(text="Available Services", blocks=all_blocks)
+        except Exception as e:
+            logger.error(f"Error sending 'services' command response: {e}")
+        return
+
+
     # --- Dispatch to Knowledge Base Service for queries (e.g., "log alerts alerts") ---
     else:
         # Let the knowledge base service determine if a service command was invoked
