@@ -1,5 +1,5 @@
 
-# Purpose
+# Purposes
 Log-alert is a  Kapacitor-based service that processes incoming Network Device syslogs and generates alerts which are written back to [tsdb-cluster-data](https://github.ibm.com/nettools/tsdb-cluster-meta). These metrics are used for monitoring and alerting of our platform and services.
 
 # kapacitor-syslog

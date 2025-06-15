@@ -1,326 +1,700 @@
+import asyncio
 import re
-import threading
-import time
-from datetime import datetime
-import dateparser
-from dateutil.rrule import rrule, WEEKLY, DAILY, MONTHLY, HOURLY, MO, TU, WE, TH, FR, SA, SU
 import logging
+import pytz
+import os
+from datetime import datetime, timedelta, time, date 
 
 logger = logging.getLogger(__name__)
 
-# --- Global State for Reminders (only within this module) ---
-reminders_queue = []  # (next_occurrence_datetime, target_id, message_text, recurrence_info, original_command_user_id)
-reminders_lock = threading.Lock()
-user_last_reminder_details = {} # Stores last reminder details for snooze functionality
-slack_app_client = None # Will be initialized by main.py
+reminders_store = {}
+next_reminder_id = 1
+slack_client = None 
 
-# --- Initialization Function for this module ---
-def initialize_reminder_system(app_instance):
-    global slack_app_client # Declare global to modify the module-level variable
-    slack_app_client = app_instance.client # Get the underlying WebClient
-    logger.info("Slack app client assigned to reminder module.")
+# Define your bot's timezone from environment variable, default to UTC for safety if not set
+# CRITICAL: Ensure BOT_TIMEZONE is set to "Asia/Kolkata" in your main.py or environment.
+BOT_TIMEZONE_STR = os.getenv("BOT_TIMEZONE", "UTC") 
+try:
+    BOT_TIMEZONE = pytz.timezone(BOT_TIMEZONE_STR)
+    logger.info(f"Bot timezone set to: {BOT_TIMEZONE.tzname(datetime.now())} ({BOT_TIMEZONE_STR})")
+except pytz.UnknownTimeZoneError:
+    logger.error(f"Unknown BOT_TIMEZONE specified: {BOT_TIMEZONE_STR}. Defaulting to UTC.")
+    BOT_TIMEZONE = pytz.timezone("UTC")
 
-    # Start the reminder worker thread when the system is initialized
-    threading.Thread(target=reminder_worker, daemon=True).start()
-    logger.info("Reminder worker thread started from services/tasks/reminders.py.")
 
-# --- Helper to calculate next recurring time ---
-def calculate_next_recurrence(start_time, recurrence_info):
-    if not recurrence_info or "freq" not in recurrence_info:
-        return None
+def initialize_reminder_system(client):
+    global slack_client
+    slack_client = client
+    logger.info("Reminder system initialized.")
+    asyncio.create_task(check_reminders_loop())
 
-    freq = recurrence_info["freq"]
-    interval = recurrence_info.get("interval", 1)
-    byweekday = recurrence_info.get("byweekday")
-    byhour = recurrence_info.get("byhour")
-    byminute = recurrence_info.get("byminute")
+async def set_new_reminder(message: str, scheduled_time: datetime, target_channel: str, user_id: str, say_function):
+    global next_reminder_id
 
-    try:
-        rule = rrule(
-            freq=freq,
-            interval=interval,
-            dtstart=start_time,
-            byweekday=byweekday,
-            byhour=byhour,
-            byminute=byminute
-        )
-        next_occurrence = rule.after(start_time)
-        return next_occurrence
-    except Exception as e:
-        logger.error(f"Error calculating next recurrence with rrule: {e}")
-        return None
+    # Ensure scheduled_time is timezone-aware in BOT_TIMEZONE first if it's naive
+    if scheduled_time.tzinfo is None or scheduled_time.tzinfo.utcoffset(scheduled_time) is None:
+        scheduled_time = BOT_TIMEZONE.localize(scheduled_time)
+        logger.debug(f"set_new_reminder: Naive scheduled_time localized to BOT_TIMEZONE: {scheduled_time}")
+    
+    # Convert to UTC for storage and consistent comparison
+    scheduled_time_utc = scheduled_time.astimezone(pytz.utc)
 
-# --- Reminder Scheduling ---
-def schedule_reminder(next_occurrence_time, target_id, message_text, recurrence_info=None, original_command_user_id=None):
-    with reminders_lock:
-        reminders_queue.append((next_occurrence_time, target_id, message_text, recurrence_info, original_command_user_id))
-        reminders_queue.sort(key=lambda r: r[0])
+    now_utc = datetime.now(pytz.utc)
+    
+    logger.debug(f"set_new_reminder: Comparing scheduled_time_utc ({scheduled_time_utc}) vs now_utc ({now_utc})")
+    logger.debug(f"set_new_reminder: Is scheduled_time_utc <= now_utc? {scheduled_time_utc <= now_utc}")
 
-        user_last_reminder_details[original_command_user_id] = (next_occurrence_time, target_id, message_text, recurrence_info)
+    if scheduled_time_utc <= now_utc:
+        logger.warning(f"set_new_reminder: Attempted to set reminder in the past. Scheduled UTC: {scheduled_time_utc}, Current UTC: {now_utc}")
+        await say_function(channel=user_id, text=f"Sorry <@{user_id}>, I can't set a reminder for a time in the past. Please try again with a future time.", ephemeral=True)
+        return False
 
-    logger.info(f"Scheduled: {next_occurrence_time} - Target: {target_id} - Msg: '{message_text}' - Recurrence: {recurrence_info} - By: {original_command_user_id}")
+    reminder_id = f"reminder_{next_reminder_id}"
+    next_reminder_id += 1
 
-# --- Reminder Thread Worker ---
-def reminder_worker():
-    while slack_app_client is None:
-        logger.info("Reminder worker: Waiting for Slack app client to be initialized...")
-        time.sleep(1)
+    new_reminder = {
+        "id": reminder_id,
+        "message": message,
+        "scheduled_time": scheduled_time_utc, # Stored in UTC
+        "target_channel": target_channel,
+        "user_id": user_id,
+        "set_at": datetime.now(pytz.utc)
+    }
+    reminders_store[reminder_id] = new_reminder
+    logger.info(f"Reminder set: {new_reminder}")
 
+    user_local_time_for_display = await get_user_timezone_aware_datetime(user_id, scheduled_time_utc) 
+    formatted_time = user_local_time_for_display.strftime("%A, %B %d, %Y at %I:%M %p %Z")
+
+    confirmation_message = f"Got it! I'll remind <@{user_id}> about '{message}' on {formatted_time}."
+    if target_channel != user_id:
+        if target_channel.startswith('C') or target_channel.startswith('G'): 
+             confirmation_message = f"Got it! I'll remind <@{user_id}> (and post in <#{target_channel}>) about '{message}' on {formatted_time}."
+    
+    await say_function(channel=user_id, text=confirmation_message, ephemeral=True) 
+    logger.info(f"Confirmation sent for reminder ID {reminder_id}.")
+    return True
+
+
+async def check_reminders_loop():
     while True:
-        now = datetime.now()
-        reminders_due = []
-        with reminders_lock:
-            reminders_due = [r for r in reminders_queue if r[0] <= now]
-            for r in reminders_due:
-                reminders_queue.remove(r)
+        await asyncio.sleep(1)
+        now_utc = datetime.now(pytz.utc)
+        
+        reminders_to_trigger_ids = []
+        for reminder_id, reminder in list(reminders_store.items()):
+            if now_utc >= reminder["scheduled_time"]:
+                reminders_to_trigger_ids.append(reminder_id)
+        
+        for reminder_id in reminders_to_trigger_ids:
+            await send_reminder(reminder_id)
+            
 
-        for r in reminders_due:
-            r_time, r_target_id, r_message_text, r_recurrence_info, r_original_user_id = r
-
-            try:
-                if r_target_id.startswith('#'):
-                    slack_app_client.chat_postMessage(
-                        channel=r_target_id,
-                        text=f"🔔 Reminder: {r_message_text}"
-                    )
-                else:
-                     slack_app_client.chat_postMessage(
-                        channel=r_target_id,
-                        text=f"🔔 <@{r_target_id}>, Reminder: {r_message_text}"
-                    )
-
-                logger.info(f"Sent reminder to {r_target_id}: '{r_message_text}'")
-
-                if r_recurrence_info:
-                    next_time = calculate_next_recurrence(r_time, r_recurrence_info)
-                    if next_time:
-                        schedule_reminder(next_time, r_target_id, r_message_text, r_recurrence_info, r_original_user_id)
-                    else:
-                        logger.warning(f"Warning: Could not calculate next recurrence for '{r_message_text}'")
-
-            except Exception as e:
-                logger.error(f"Error sending reminder to {r_target_id}: {e}")
-
-        time.sleep(1)
-
-# --- Help Message (defined here as it's module-specific) ---
-def get_reminder_help_message(user_id):
-    return f"""
-Hi <@{user_id}>, here's how you can set reminders with me (`@nettools_bot`):
-
-**One-time reminders (use 'to' or quotes for the message):**
-• `remind me in 5 minutes to check Jenkins`
-• `remind me tomorrow at 10am to deploy update`
-• `remind #dev-ops on June 1st to review pipeline`
-• `remind me tomorrow 9pm to follow up on vuln issues`
-• `remind me next Tuesday at 2pm **"about the project sync"`** (using quotes for the message)
-
-**Recurring reminders (use 'to' or quotes for the message):**
-• `remind me every day at 8am to check dashboard`
-• `remind #team-alpha every Monday at 9am to "Update project status"`
-• `remind me every Thursday to file expense reports`
-• `remind me every hour to check metrics`
-
-**Manage reminders:**
-• `remind me snooze for 2 hours` (snoozes your last reminder)
-• `remind me snooze until tomorrow morning`
-• `remind list` (shows your active reminders)
-• `remind cancel all` (cances all your reminders)
-• `remind cancel "check Jenkins"` (cancels specific reminder by message)
-"""
-
-# --- Main Reminder Command Handler ---
-def handle_reminder_command(text_after_mention, user_id, channel_id, say_function):
-    text_after_remind_prefix = re.sub(r"^remind\s*", "", text_after_mention, flags=re.IGNORECASE).strip()
-    text_to_parse = text_after_remind_prefix.lower()
-
-    # --- Cancel Command ---
-    cancel_match = re.match(r"cancel\s+(.+)", text_to_parse)
-    if cancel_match:
-        cancel_argument = cancel_match.group(1).strip()
-
-        with reminders_lock:
-            reminders_to_remove = []
-            if cancel_argument == "all":
-                for r in reminders_queue:
-                    if r[4] == user_id:
-                        reminders_to_remove.append(r)
-                if reminders_to_remove:
-                    for r_item in reminders_to_remove:
-                        reminders_queue.remove(r_item)
-                    say_function(f"Okay <@{user_id}>, I've cancelled all your reminders. 👋")
-                else:
-                    say_function(f"<@{user_id}>, you don't have any active reminders to cancel. 🤔")
-            else:
-                target_message_to_cancel = cancel_argument.strip('"').strip("'").lower()
-                found_and_removed = False
-                for i in reversed(range(len(reminders_queue))):
-                    r = reminders_queue[i]
-                    if r[4] == user_id and r[2].lower() == target_message_to_cancel:
-                        reminders_queue.pop(i)
-                        found_and_removed = True
-                        break
-
-                if found_and_removed:
-                    say_function(f"Okay <@{user_id}>, I've cancelled your reminder for '{target_message_to_cancel}'. ✅")
-                else:
-                    say_function(f"Sorry <@{user_id}>, I couldn't find a reminder matching '{target_message_to_cancel}' for you. 😔")
-        return
-
-    # --- Snooze Command ---
-    snooze_match = re.match(r"snooze (?:for|until) (.+)", text_to_parse)
-    if snooze_match:
-        snooze_duration_text = snooze_match.group(1).strip()
-        snooze_time = dateparser.parse(snooze_duration_text, settings={'PREFER_DATES_FROM': 'future', 'RELATIVE_BASE': datetime.now()})
-
-        if user_id in user_last_reminder_details:
-            if snooze_time:
-                last_rem_time, last_rem_target_id, last_rem_message, last_rem_recurrence_info = user_last_reminder_details[user_id]
-                schedule_reminder(snooze_time, last_rem_target_id, last_rem_message, last_rem_recurrence_info, user_id)
-                say_function(f"Snoozed your reminder to {snooze_time.strftime('%Y-%m-%d %H:%M:%S')}, <@{user_id}>. 😴")
-            else:
-                say_function(f"Sorry <@{user_id}>, I couldn't understand the snooze time: '{snooze_duration_text}'.\n"
-                             f"Please try: `remind me snooze for 2 hours` or `remind me snooze until tomorrow morning`. ⏰")
-        else:
-            say_function(f"Sorry <@{user_id}>, I don't have a recent reminder for you to snooze. First, set a reminder! 😉")
-        return
-
-    # --- List Reminders ---
-    if text_to_parse == "list":
-        with reminders_lock:
-            user_specific_reminders = [
-                r for r in reminders_queue
-                if r[4] == user_id
-            ]
-
-        if user_specific_reminders:
-            message = "Your upcoming reminders: 📝\n" + "\n".join([
-                f"• {r[0].strftime('%Y-%m-%d %H:%M:%S')} - {'to ' + r[1] if r[1].startswith('#') else 'for you'} - '{r[2]}' "
-                f"{'(recurring)' if r[3] else ''}" for r in user_specific_reminders
-            ])
-            say_function(message)
-        else:
-            say_function(f"You don't have any upcoming reminders, <@{user_id}>. 🎉")
-        return
-
-    # --- Recurring Reminder ---
-    recurring_pattern = re.search(
-        r"^(me|#[\w-]+)?\s*(every\s+(?:\d+\s+)?(?:day|week|month|hour|min|minute|sec|second|mon|tue|wed|thu|fri|sat|sun)(?:\s+at\s+\d{1,2}(?::\d{2})?(?:am|pm)?)?)\s+(?:to|about|that|\"|\')(.+)(?:[\"|\']$)?",
-        text_after_remind_prefix,
-        flags=re.IGNORECASE
-    )
-
-    if recurring_pattern:
-        target_str = recurring_pattern.group(1) if recurring_pattern.group(1) else "me"
-        recurrence_phrase = recurring_pattern.group(2).strip()
-        message_content = recurring_pattern.group(3).strip()
-
-        target_id_for_recurrence = user_id if target_str.lower() == "me" else target_str
-
-        message_content = message_content.strip('"').strip("'").strip()
-
-        if not message_content:
-            say_function(f"Sorry <@{user_id}>, I need a message for your recurring reminder. " + get_reminder_help_message(user_id))
-            return
-
-        recurrence_info = {}
-        parsed_recurrence_time = dateparser.parse(
-            recurrence_phrase,
-            settings={'PREFER_DATES_FROM': 'future', 'RELATIVE_BASE': datetime.now()}
-        )
-
-        base_time_for_rrule = datetime.now().replace(second=0, microsecond=0)
-
-        if parsed_recurrence_time and parsed_recurrence_time.hour is not None and parsed_recurrence_time.minute is not None:
-            recurrence_info["byhour"] = parsed_recurrence_time.hour
-            recurrence_info["byminute"] = parsed_recurrence_time.minute
-            base_time_for_rrule = base_time_for_rrule.replace(
-                hour=parsed_recurrence_time.hour,
-                minute=parsed_recurrence_time.minute
-            )
-
-        interval_match = re.search(r'every\s+(\d+)\s+', recurrence_phrase, re.IGNORECASE)
-        interval = int(interval_match.group(1)) if interval_match else 1
-        recurrence_info["interval"] = interval
-
-        if "day" in recurrence_phrase:
-            recurrence_info["freq"] = DAILY
-        elif "week" in recurrence_phrase:
-            recurrence_info["freq"] = WEEKLY
-        elif "month" in recurrence_phrase:
-            recurrence_info["freq"] = MONTHLY
-        elif "hour" in recurrence_phrase:
-            recurrence_info["freq"] = HOURLY
-        elif "min" in recurrence_phrase or "minute" in recurrence_phrase or "sec" in recurrence_phrase or "second" in recurrence_phrase:
-            say_function(f"Sorry <@{user_id}>, I currently support recurring reminders for `every day`, `week`, `month`, `hour`, or specific days (e.g., `every Monday`). \n"
-                         f"I cannot set recurring reminders for arbitrary minute/second intervals like '{recurrence_phrase}' directly with `rrule` based patterns right now. " + get_reminder_help_message(user_id))
-            return
-
-        byweekday_map = {
-            "mon": MO, "monday": MO, "tue": TU, "tuesday": TU, "wed": WE, "wednesday": WE,
-            "thu": TH, "thursday": TH, "fri": FR, "friday": FR, "sat": SA, "saturday": SA,
-            "sun": SU, "sunday": SU
-        }
-        found_byweekday = []
-        for day_str, rrule_day in byweekday_map.items():
-            if day_str in recurrence_phrase:
-                found_byweekday.append(rrule_day)
-
-        if found_byweekday:
-            recurrence_info["byweekday"] = found_byweekday
-            recurrence_info["freq"] = WEEKLY
-
-        if "freq" not in recurrence_info:
-             recurrence_info["freq"] = DAILY
+async def send_reminder(reminder_id):
+    if reminder_id in reminders_store:
+        reminder = reminders_store[reminder_id]
+        message = reminder["message"]
+        channel = reminder["target_channel"]
+        user_id = reminder["user_id"]
 
         try:
-            first_occurrence_rule = rrule(
-                freq=recurrence_info["freq"],
-                interval=recurrence_info.get("interval", 1),
-                dtstart=base_time_for_rrule,
-                byweekday=recurrence_info.get("byweekday"),
-                byhour=recurrence_info.get("byhour"),
-                byminute=recurrence_info.get("byminute")
+            await slack_client.chat_postMessage(
+                channel=channel,
+                text=f"🔔 Reminder for <@{user_id}>: {message}"
             )
-            first_occurrence = first_occurrence_rule.after(datetime.now())
-
-            if first_occurrence:
-                schedule_reminder(first_occurrence, target_id_for_recurrence, message_content, recurrence_info, user_id)
-                say_function(f"✅ Recurring reminder set for {first_occurrence.strftime('%Y-%m-%d %H:%M:%S')} {'to ' + target_id_for_recurrence if target_id_for_recurrence.startswith('#') else 'for you'}: '{message_content}' (repeats {recurrence_phrase}).")
-            else:
-                say_function(f"Sorry <@{user_id}>, I couldn't figure out the first occurrence for that recurring reminder. " + get_reminder_help_message(user_id))
+            logger.info(f"Reminder '{reminder_id}' sent for '{message}' to {channel}.")
+            del reminders_store[reminder_id]
         except Exception as e:
-            logger.error(f"Error setting recurring reminder: {e}")
-            say_function(f"Sorry <@{user_id}>, I had trouble setting that recurring reminder. Error: {e}. " + get_reminder_help_message(user_id))
-        return
-
-    # --- One-Time Reminder ---
-    one_time_pattern = re.search(
-        r"^(me|#[\w-]+)?\s*(.*?)\s+(?:to|about|that|\"|\')(.+)(?:[\"|\']$)?",
-        text_after_remind_prefix,
-        flags=re.IGNORECASE
-    )
-
-    if one_time_pattern:
-        target_str = one_time_pattern.group(1) if one_time_pattern.group(1) else "me"
-        time_phrase_candidate = one_time_pattern.group(2).strip()
-        message_content = one_time_pattern.group(3).strip()
-
-        target_id_for_one_time = user_id if target_str.lower() == "me" else target_str
-        message_content = message_content.strip('"').strip("'").strip()
-
-        when_dt = dateparser.parse(
-            time_phrase_candidate,
-            settings={'PREFER_DATES_FROM': 'future', 'RELATIVE_BASE': datetime.now()}
-        )
-
-        if when_dt and message_content:
-            schedule_reminder(when_dt, target_id_for_one_time, message_content, None, user_id)
-            say_function(f"✅ Got it <@{user_id}>. I’ll remind {'you' if target_id_for_one_time == user_id else target_id_for_one_time} to '{message_content}' at {when_dt.strftime('%Y-%m-%d %H:%M:%S')}.")
-            return
-        else:
-            say_function(f"Sorry <@{user_id}>, I couldn't understand that reminder format. 😕\n" + get_reminder_help_message(user_id))
-            return
+            logger.error(f"Error sending reminder '{reminder_id}' to {channel}: {e}", exc_info=True)
     else:
-        say_function(get_reminder_help_message(user_id))
+        logger.warning(f"Attempted to send non-existent reminder {reminder_id}.")
+
+async def get_user_timezone_aware_datetime(user_id: str, utc_datetime: datetime) -> datetime:
+    logger.debug(f"get_user_timezone_aware_datetime: Input UTC datetime: {utc_datetime}")
+    if not slack_client:
+        logger.warning("Slack client not initialized for timezone lookup. Returning BOT_TIMEZONE datetime.")
+        return utc_datetime.astimezone(BOT_TIMEZONE)
+
+    try:
+        response = await slack_client.users_info(user=user_id)
+        if response["ok"]:
+            user_profile = response["user"]
+            tz_label = user_profile.get("tz_label")
+            tz_offset_sec = user_profile.get("tz_offset")
+            logger.debug(f"get_user_timezone_aware_datetime: User '{user_id}' profile: tz_label='{tz_label}', tz_offset_sec='{tz_offset_sec}'")
+
+            if tz_label:
+                try:
+                    user_timezone = pytz.timezone(tz_label)
+                    local_dt = utc_datetime.astimezone(user_timezone)
+                    logger.debug(f"get_user_timezone_aware_datetime: Converted to user timezone '{tz_label}': {local_dt}")
+                    return local_dt
+                except pytz.UnknownTimeZoneError:
+                    logger.warning(f"get_user_timezone_aware_datetime: Unknown timezone label '{tz_label}' for user {user_id}. Falling back to offset or BOT_TIMEZONE.")
+            
+            if tz_offset_sec is not None:
+                offset_minutes = int(tz_offset_sec / 60)
+                fixed_offset_tz = pytz.FixedOffset(offset_minutes) 
+                local_dt = utc_datetime.astimezone(fixed_offset_tz)
+                logger.debug(f"get_user_timezone_aware_datetime: Converted to fixed offset '{offset_minutes} min': {local_dt}")
+                return local_dt
+        else:
+            logger.error(f"get_user_timezone_aware_datetime: Failed to fetch user info for {user_id}: {response['error']}")
+    except Exception as e:
+        logger.error(f"get_user_timezone_aware_datetime: Error fetching user timezone for {user_id}: {e}", exc_info=True)
+    
+    logger.warning(f"get_user_timezone_aware_datetime: Could not determine timezone for user {user_id}. Using BOT_TIMEZONE as fallback: {utc_datetime.astimezone(BOT_TIMEZONE)}")
+    return utc_datetime.astimezone(BOT_TIMEZONE)
+
+# --- TIME PARSING HELPER FUNCTIONS ---
+
+def _parse_time_of_day_component(time_str: str) -> time | None:
+    time_str = time_str.lower().strip().replace(" ", "") # Remove all spaces for parsing
+    logger.debug(f"_parse_time_of_day_component received: '{time_str}' (cleaned)")
+
+    formats_to_try = [
+        "%I:%M%p",  # 02:30pm
+        "%I%p",     # 2pm (implies :00 minutes)
+        "%H:%M",    # 14:30 (24-hour)
+        "%H"        # 14 (24-hour, implies :00 minutes)
+    ]
+    
+    for fmt in formats_to_try:
+        try:
+            if fmt == "%I%p":
+                # Handle cases like "2pm" by adding ":00" for strptime
+                if re.fullmatch(r"\d{1,2}(?:am|pm)", time_str):
+                    parsed_time = datetime.strptime(f"{time_str[:-2]}:00{time_str[-2:]}", "%I:%M%p").time()
+                    logger.debug(f"_parse_time_of_day_component matched '{time_str}' with '{fmt}' -> {parsed_time}")
+                    return parsed_time
+            elif fmt == "%H":
+                # Handle cases like "14" by adding ":00" for strptime
+                if re.fullmatch(r"\d{1,2}", time_str):
+                    parsed_time = datetime.strptime(f"{time_str}:00", "%H:%M").time()
+                    logger.debug(f"_parse_time_of_day_component matched '{time_str}' with '{fmt}' -> {parsed_time}")
+                    return parsed_time
+            else:
+                parsed_time = datetime.strptime(time_str, fmt).time()
+                logger.debug(f"_parse_time_of_day_component matched '{time_str}' with '{fmt}' -> {parsed_time}")
+                return parsed_time
+        except ValueError:
+            logger.debug(f"_parse_time_of_day_component failed to match '{time_str}' with '{fmt}'")
+            continue
+    logger.debug(f"_parse_time_of_day_component: No time component parsed for '{time_str}'")
+    return None
+
+def _parse_date_component(date_str: str, base_datetime: datetime) -> date | None:
+    date_str = date_str.lower().strip()
+    logger.debug(f"_parse_date_component received: '{date_str}'")
+    
+    today_date = base_datetime.date()
+
+    if date_str == "today":
+        logger.debug(f"_parse_date_component: matched 'today' -> {today_date}")
+        return today_date
+    elif date_str == "tomorrow":
+        parsed_date = today_date + timedelta(days=1)
+        logger.debug(f"_parse_date_component: matched 'tomorrow' -> {parsed_date}")
+        return parsed_date
+    elif date_str == "yesterday": 
+        parsed_date = today_date - timedelta(days=1)
+        logger.debug(f"_parse_date_component: matched 'yesterday' -> {parsed_date}")
+        return parsed_date
+
+    weekday_map = {
+        "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3,
+        "friday": 4, "saturday": 5, "sunday": 6
+    }
+    weekday_match = re.match(r"^(?:next\s+)?(monday|tuesday|wednesday|thursday|friday|saturday|sunday)$", date_str)
+    if weekday_match:
+        target_day_name = weekday_match.group(1)
+        target_weekday = weekday_map[target_day_name]
+        
+        days_ahead = target_weekday - today_date.weekday()
+        if days_ahead <= 0: # If it's today or in the past, move to next week
+            days_ahead += 7
+        
+        parsed_date = today_date + timedelta(days=days_ahead)
+        logger.debug(f"_parse_date_component: matched '{date_str}' -> {parsed_date}")
+        return parsed_date
+
+    # MM/DD/YYYY, MM/DD
+    mdy_match = re.match(r"(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?$", date_str)
+    if mdy_match:
+        month = int(mdy_match.group(1))
+        day = int(mdy_match.group(2))
+        year = int(mdy_match.group(3)) if mdy_match.group(3) else base_datetime.year
+        if len(str(year)) == 2: year += 2000 # Assume 2-digit years are 20xx
+
+        try:
+            parsed_date = datetime(year, month, day).date()
+            # If no year given or 2-digit year was used and date is in the past, assume next year
+            if (not mdy_match.group(3) or len(mdy_match.group(3)) == 2) and parsed_date < today_date:
+                parsed_date = parsed_date.replace(year=parsed_date.year + 1)
+            logger.debug(f"_parse_date_component: matched '{date_str}' (MM/DD/YYYY) -> {parsed_date}")
+            return parsed_date
+        except ValueError:
+            logger.debug(f"_parse_date_component: Invalid MM/DD/YYYY date: {date_str}")
+            return None 
+
+    # Month Day, Year (e.g., June 25th, 2024 or Jun 25)
+    month_map = {
+        "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+        "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12
+    }
+    # Adjusted regex to robustly handle "th/st/nd/rd" suffixes and optional year
+    month_day_match = re.match(r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(\d{1,2})(?:st|nd|rd|th)?(?:,\s*(\d{4}))?$", date_str)
+    if month_day_match:
+        month_abbr = month_day_match.group(1)[:3] # Take first 3 chars for map lookup
+        month = month_map.get(month_abbr)
+        day = int(month_day_match.group(2))
+        year = int(month_day_match.group(3)) if month_day_match.group(3) else base_datetime.year
+
+        if month is None:
+            logger.debug(f"_parse_date_component: Invalid month name in date: {date_str}")
+            return None
+
+        try:
+            parsed_date = datetime(year, month, day).date()
+            # If no year given and date is in the past, assume next year
+            if not month_day_match.group(3) and parsed_date < today_date:
+                parsed_date = parsed_date.replace(year=parsed_date.year + 1)
+            logger.debug(f"_parse_date_component: matched '{date_str}' (Month Day Year) -> {parsed_date}")
+            return parsed_date
+        except ValueError:
+            logger.debug(f"_parse_date_component: Invalid Month Day Year date: {date_str}")
+            return None 
+    
+    logger.debug(f"_parse_date_component: No date component parsed for '{date_str}'")
+    return None
+
+def _parse_relative_time_delta(value: int, unit: str) -> timedelta | None:
+    unit = unit.lower().strip()
+    logger.debug(f"_parse_relative_time_delta: Value='{value}', Unit='{unit}'")
+    if unit in ["second", "seconds", "sec", "s"]: # Added 's' and 'sec'
+        return timedelta(seconds=value)
+    elif unit in ["minute", "minutes", "min", "mins"]: # Added 'min', 'mins'
+        return timedelta(minutes=value)
+    elif unit in ["hour", "hours", "hr", "hrs"]: # Added 'hr', 'hrs'
+        return timedelta(hours=value)
+    elif unit in ["day", "days"]:
+        return timedelta(days=value)
+    elif unit in ["week", "weeks", "wk", "wks"]: # Added 'wk', 'wks'
+        return timedelta(weeks=value)
+    logger.debug(f"_parse_relative_time_delta: Unrecognized relative time unit: {unit}")
+    return None
+
+# --- Main Time String Parser ---
+def parse_time_string_to_datetime(time_string: str, current_datetime_input: datetime) -> datetime | None:
+    # Do not strip all spaces here, as "in 5 minutes" relies on it.
+    # Instead, each regex will handle its own leading/trailing spaces.
+    time_string_lower = time_string.lower().strip() 
+    
+    # Ensure current_datetime_input is localized to BOT_TIMEZONE for consistent parsing base
+    if current_datetime_input.tzinfo is None or current_datetime_input.tzinfo.utcoffset(current_datetime_input) is None:
+        current_datetime = BOT_TIMEZONE.localize(current_datetime_input)
+    else:
+        current_datetime = current_datetime_input.astimezone(BOT_TIMEZONE)
+
+    logger.debug(f"*** parse_time_string_to_datetime: Input='{time_string_lower}', Relative to='{current_datetime}' ({current_datetime.tzinfo}) ***")
+
+    # Define common patterns for date and time phrases locally within this function
+    # Regex for a time component (e.g., "2pm", "14:30")
+    time_phrase_pattern = r"\b(\d{1,2}(?::\d{2})?(?:\s*(?:am|pm))?)\b" 
+    
+    # Regex for a date component (e.g., "today", "tomorrow", "june 25th", "6/25")
+    date_phrase_pattern = r"\b(?:today|tomorrow|yesterday|next\s+\w+|last\s+\w+|mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?|\d{1,2}[/\-]\d{1,2}(?:[/\-]\d{2,4})?|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?(?:,\s*\d{4})?)\b"
+
+
+    # --- Attempt 1: Relative time (e.g., "in 5 minutes", "1 hour") ---
+    # Relaxed regex to handle optional spaces around number and unit, and more unit variations
+    relative_pattern_1 = re.match(r"in\s+(\d+)\s*(second|seconds|sec|s|minute|minutes|min|mins|hour|hours|hr|hrs|day|days|week|weeks|wk|wks)\b", time_string_lower)
+    if relative_pattern_1:
+        value = int(relative_pattern_1.group(1))
+        unit = relative_pattern_1.group(2)
+        logger.debug(f"parse_time_string_to_datetime: Matched relative_pattern_1. Value='{value}', Unit='{unit}'")
+        delta = _parse_relative_time_delta(value, unit)
+        if delta:
+            parsed_dt = current_datetime + delta
+            logger.debug(f"parse_time_string_to_datetime: Parsed as relative time (in X units): {parsed_dt}")
+            return parsed_dt
+        else:
+            logger.debug(f"parse_time_string_to_datetime: _parse_relative_time_delta returned None for '{unit}'")
+    
+    relative_pattern_2 = re.match(r"(\d+)\s*(second|seconds|sec|s|minute|minutes|min|mins|hour|hours|hr|hrs|day|days|week|weeks|wk|wks)\b", time_string_lower)
+    if relative_pattern_2:
+        value = int(relative_pattern_2.group(1))
+        unit = relative_pattern_2.group(2)
+        logger.debug(f"parse_time_string_to_datetime: Matched relative_pattern_2. Value='{value}', Unit='{unit}'")
+        delta = _parse_relative_time_delta(value, unit)
+        if delta:
+            parsed_dt = current_datetime + delta
+            logger.debug(f"parse_time_string_to_datetime: Parsed as relative time (X units): {parsed_dt}")
+            return parsed_dt
+        else:
+            logger.debug(f"parse_time_string_to_datetime: _parse_relative_time_delta returned None for '{unit}'")
+
+
+    # --- Attempt 2: Explicit Date and Time (e.g., "today 2pm", "tomorrow at 10am", "6/25 3:30pm") ---
+    # Try "Date AT/ON Time" (e.g., "tomorrow at 10am", "june 25th at 2pm")
+    combined_pattern_1 = re.match(rf"({date_phrase_pattern})\s+(?:at|on)\s+({time_phrase_pattern})", time_string_lower, re.IGNORECASE)
+    if combined_pattern_1:
+        potential_date_str = combined_pattern_1.group(1)
+        potential_time_str = combined_pattern_1.group(2)
+        logger.debug(f"parse_time_string_to_datetime: Pattern 1 (Date AT/ON Time) match. Date='{potential_date_str}', Time='{potential_time_str}'")
+        parsed_date_date = _parse_date_component(potential_date_str, current_datetime)
+        parsed_time_time = _parse_time_of_day_component(potential_time_str)
+        if parsed_date_date and parsed_time_time:
+            final_dt = BOT_TIMEZONE.localize(datetime.combine(parsed_date_date, parsed_time_time))
+            logger.debug(f"parse_time_string_to_datetime: Parsed as explicit Date+Time (Pattern 1): {final_dt}")
+            return final_dt
+        else:
+            logger.debug(f"parse_time_string_to_datetime: Pattern 1: Failed to parse sub-components. Date:{parsed_date_date}, Time:{parsed_time_time}")
+
+    # Pattern 2: Date followed by Time (no explicit "at/on", e.g., "today 2pm", "june 25th 2pm")
+    combined_pattern_2 = re.match(rf"({date_phrase_pattern})\s*({time_phrase_pattern})", time_string_lower, re.IGNORECASE)
+    if combined_pattern_2:
+        potential_date_str = combined_pattern_2.group(1)
+        potential_time_str = combined_pattern_2.group(2)
+        logger.debug(f"parse_time_string_to_datetime: Pattern 2 (Date Time) match. Date='{potential_date_str}', Time='{potential_time_str}'")
+        parsed_date_date = _parse_date_component(potential_date_str, current_datetime)
+        parsed_time_time = _parse_time_of_day_component(potential_time_str)
+        if parsed_date_date and parsed_time_time:
+            final_dt = BOT_TIMEZONE.localize(datetime.combine(parsed_date_date, parsed_time_time))
+            logger.debug(f"parse_time_string_to_datetime: Parsed as explicit Date+Time (Pattern 2): {final_dt}")
+            return final_dt
+        else:
+            logger.debug(f"parse_time_string_to_datetime: Pattern 2: Failed to parse sub-components. Date:{parsed_date_date}, Time:{parsed_time_time}")
+
+    # Pattern 3: Time followed by Date (e.g., "2pm today", "10am tomorrow")
+    combined_pattern_3 = re.match(rf"({time_phrase_pattern})\s*(?:on)?\s*({date_phrase_pattern})", time_string_lower, re.IGNORECASE)
+    if combined_pattern_3:
+        potential_time_str = combined_pattern_3.group(1)
+        potential_date_str = combined_pattern_3.group(2)
+        logger.debug(f"parse_time_string_to_datetime: Pattern 3 (Time Date) match. Time='{potential_time_str}', Date='{potential_date_str}'")
+        parsed_time_time = _parse_time_of_day_component(potential_time_str)
+        parsed_date_date = _parse_date_component(potential_date_str, current_datetime)
+        if parsed_date_date and parsed_time_time:
+            final_dt = BOT_TIMEZONE.localize(datetime.combine(parsed_date_date, parsed_time_time))
+            logger.debug(f"parse_time_string_to_datetime: Parsed as explicit Date+Time (Pattern 3): {final_dt}")
+            return final_dt
+        else:
+            logger.debug(f"parse_time_string_to_datetime: Pattern 3: Failed to parse sub-components. Time:{parsed_time_time}, Date:{parsed_date_date}")
+
+
+    # --- Attempt 3: Time-only (e.g., "1 am", "12:54 pm", "14:30") ---
+    logger.debug(f"parse_time_string_to_datetime: Attempting time-only parsing from '{time_string_lower}'.")
+    parsed_time_time = _parse_time_of_day_component(time_string_lower)
+    if parsed_time_time:
+        # Combine with current date, then check if time has passed
+        scheduled_datetime = current_datetime.replace(
+            hour=parsed_time_time.hour, 
+            minute=parsed_time_time.minute, 
+            second=0, microsecond=0
+        )
+        logger.debug(f"parse_time_string_to_datetime: Time-only initial datetime: {scheduled_datetime}")
+
+        # If the parsed time (e.g., 10 AM) is <= current time (e.g., 10:05 AM), assume next day
+        if scheduled_datetime <= current_datetime:
+            scheduled_datetime += timedelta(days=1)
+            logger.debug(f"parse_time_string_to_datetime: Time-only '{time_string_lower}' passed today, moved to tomorrow. Result: {scheduled_datetime}")
+        else:
+            logger.debug(f"parse_time_string_to_datetime: Time-only '{time_string_lower}' parsed for today. Result: {scheduled_datetime}")
+        return scheduled_datetime
+
+    # --- Attempt 4: Date-only (e.g., "tomorrow", "next Monday", "june 25") ---
+    logger.debug(f"parse_time_string_to_datetime: Attempting date-only parsing from '{time_string_lower}'.")
+    parsed_date_date = _parse_date_component(time_string_lower, current_datetime)
+    if parsed_date_date:
+        default_time = time(9, 0) # Default to 9 AM
+        final_dt = BOT_TIMEZONE.localize(datetime.combine(parsed_date_date, default_time))
+        logger.debug(f"parse_time_string_to_datetime: Date-only initial datetime (with default time): {final_dt}")
+        
+        # If the date is today and default time (9 AM) has passed, move to next day
+        current_time_at_default_hour = current_datetime.replace(hour=default_time.hour, minute=default_time.minute, second=0, microsecond=0)
+        if final_dt <= current_time_at_default_hour: # This check needs to be against current_datetime, not a modified one
+            final_dt += timedelta(days=1)
+            logger.debug(f"parse_time_string_to_datetime: Date-only '{time_string_lower}' parsed, default time (9AM) passed today, moved to next day. Result: {final_dt}")
+        else:
+            logger.debug(f"parse_time_string_to_datetime: Date-only '{time_string_lower}' parsed. Result: {final_dt}")
+        return final_dt
+    
+    logger.debug(f"parse_time_string_to_datetime: All parsing attempts failed for: '{time_string_lower}'")
+    return None
+
+async def handle_reminder_command(text_after_mention: str, user_id: str, channel_id: str, say_function):
+    logger.debug(f"handle_reminder_command: Received text_after_mention='{text_after_mention}' from user='{user_id}' in channel='{channel_id}'")
+
+    original_command_text_lower = text_after_mention.strip().lower()
+
+    if original_command_text_lower in ["remind", "reminders", "reminder"]:
+        logger.info(f"handle_reminder_command: Bare '{original_command_text_lower}' command received. Redirecting to 'help' display.")
+        original_command_text_lower = "help"
+    
+    if original_command_text_lower == "help":
+        help_blocks = [
+            {
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": f"Hey there <@{user_id}>! I can help you set reminders. You can either type a custom reminder or use one of these quick options below:"
+                }
+            },
+            {
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": "*Custom Reminders (Type freely):*\n"
+                            "`remind me in 5 minutes to take a break`\n"
+                            "`remind #channel tomorrow at 10 AM to start daily standup`\n"
+                            "`remind <@someone> on June 25th 2PM to send the report`\n"
+                            "`remind to call John in 1 hour` (defaults to your DM)\n"
+                            "`remind today 12:45pm to eat lunch`\n" 
+                            "`remind tomorrow 9am to do standup`\n" 
+                            "`remind 22:30 to finish report`\n" 
+                            "`remind 10:00 to start meeting` (assumes 10 AM today or tomorrow)\n" 
+                }
+            },
+            {
+                "type": "divider"
+            },
+            {
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": "*Quick Reminders (Click a button):*\n"
+                            "_(These will remind you in your *personal Slack DM*)_"
+                }
+            },
+            {
+                "type": "actions",
+                "elements": [
+                    { 
+                        "type": "button",
+                        "text": {"type": "plain_text", "text": "5 sec", "emoji": True},
+                        "value": "5_sec_quick_reminder", 
+                        "action_id": "quick_reminder_5_sec"
+                    },
+                    {
+                        "type": "button",
+                        "text": {"type": "plain_text", "text": "5 min", "emoji": True},
+                        "value": "5_min_quick_reminder",
+                        "action_id": "quick_reminder_5_min"
+                    },
+                    {
+                        "type": "button",
+                        "text": {"type": "plain_text", "text": "15 min", "emoji": True},
+                        "value": "15_min_quick_reminder",
+                        "action_id": "quick_reminder_15_min"
+                    },
+                    {
+                        "type": "button",
+                        "text": {"type": "plain_text", "text": "1 hour", "emoji": True},
+                        "value": "1_hour_quick_reminder",
+                        "action_id": "quick_reminder_1_hour"
+                    },
+                    {
+                        "type": "button",
+                        "text": {"type": "plain_text", "text": "6 hours", "emoji": True},
+                        "value": "6_hours_quick_reminder",
+                        "action_id": "quick_reminder_6_hours"
+                    },
+                    {
+                        "type": "button",
+                        "text": {"type": "plain_text", "text": "12 hours", "emoji": True},
+                        "value": "12_hours_quick_reminder",
+                        "action_id": "quick_reminder_12_hours"
+                    },
+                    {
+                        "type": "button",
+                        "text": {"type": "plain_text", "text": "1 day", "emoji": True},
+                        "value": "1_day_quick_reminder",
+                        "action_id": "quick_reminder_1_day"
+                    }
+                ]
+            },
+            {"type": "divider"}
+        ]
+        await say_function(blocks=help_blocks)
+        logger.info(f"Reminder help message with quick buttons sent to <@{user_id}> in {channel_id}.")
         return
+
+    # If not a bare command, proceed with parsing the full command.
+    target_channel_id = user_id
+    target_user_id = user_id
+
+    # Make a mutable copy for parsing, ensuring we start with the original input
+    initial_text_for_parsing = text_after_mention.strip()
+    logger.debug(f"handle_reminder_command: Initial text_for_parsing (after 'help' check)='{initial_text_for_parsing}'")
+
+    # --- REVISED LOGIC FOR STRIPPING INITIAL COMMAND WORD & TARGET ---
+    # This captures the command, optional target, and the remaining command body.
+    # The `text_for_parsing` will be the actual command body to process.
+    
+    # Regex to capture optional "remind/reminder/reminders" followed by optional target, then the rest.
+    # Group 1: command word (e.g., "remind")
+    # Group 2: target (e.g., "me", "#channel", "<@user>")
+    # Group 3: the rest of the command string
+    command_and_target_pattern = re.match(r"^(remind|reminder)s?\b\s*(me|#\w+|<@\w+>)?\s*(.*)", initial_text_for_parsing, re.IGNORECASE)
+
+    text_for_parsing = initial_text_for_parsing # Default to original if no match
+    
+    if command_and_target_pattern:
+        # parsed_command_word = command_and_target_pattern.group(1) # Not strictly needed
+        parsed_target_string = command_and_target_pattern.group(2) # e.g., "me", "#channel", "<@user>"
+        text_for_parsing = command_and_target_pattern.group(3).strip() # This is the actual time/message part
+        
+        logger.debug(f"handle_reminder_command: Command/target matched. Target='{parsed_target_string}'. Remaining text_for_parsing='{text_for_parsing}'")
+
+        if parsed_target_string:
+            parsed_target_string = parsed_target_string.lower()
+            if parsed_target_string == "me":
+                logger.debug(f"handle_reminder_command: Explicit 'me' target. Reminder will go to user's DM.")
+            elif parsed_target_string.startswith('#'):
+                channel_name = parsed_target_string[1:]
+                try:
+                    response = await slack_client.conversations_list(types="public_channel,private_channel")
+                    found_channel = None
+                    for c in response["channels"]:
+                        if c["name_normalized"] == channel_name:
+                            found_channel = c["id"]
+                            break
+                    if found_channel:
+                        target_channel_id = found_channel
+                        logger.debug(f"handle_reminder_command: Explicit channel target: '{channel_name}' -> '{target_channel_id}'.")
+                    else:
+                        await say_function(channel=channel_id, text=f"Sorry <@{user_id}>, I couldn't find a channel named `#{channel_name}`. Please make sure the bot is in the channel if it's private.")
+                        return
+                except Exception as e:
+                    logger.error(f"handle_reminder_command: Error resolving channel name '{channel_name}': {e}", exc_info=True)
+                    await say_function(channel=channel_id, text=f"Error resolving channel `#{channel_name}`. Please try again.")
+                    return
+            elif parsed_target_string.startswith('<@'):
+                target_user_id = parsed_target_string.strip('<@>')
+                target_channel_id = target_user_id 
+                logger.debug(f"handle_reminder_command: Explicit user mention target: <@{target_user_id}>. Reminder will go to their DM.")
+        else:
+            logger.debug(f"handle_reminder_command: No explicit target keyword found after command. Defaulting to 'me'.")
+    else:
+        logger.debug(f"handle_reminder_command: No initial command word or target pattern detected. Proceeding with full text_after_mention.")
+        # `text_for_parsing` remains `initial_text_for_parsing` as set above.
+
+
+    logger.debug(f"handle_reminder_command: Final text_for_parsing for time/message extraction='{text_for_parsing}'")
+
+    scheduled_time = None
+    reminder_message = ""
+    
+    # Get current time in BOT_TIMEZONE for parsing relative times correctly
+    current_time_for_parsing = datetime.now(BOT_TIMEZONE)
+
+    # --- REVISED MESSAGE/TIME EXTRACTION LOGIC ---
+    # This logic aims to find a time phrase first and then define the message.
+    
+    # This list defines the order in which we try to find a time string within the command.
+    # We want to use the longest/most specific match possible.
+    # The patterns are designed to be captured by parse_time_string_to_datetime.
+    # Each entry is (regex_pattern_string, name_for_logging)
+    # The capture group (.*) in the message part is greedy, so the time patterns must be as specific as possible.
+    
+    # Define common patterns for time and date phrases here for use in search patterns below
+    # Regex for a time component (e.g., "2pm", "14:30")
+    time_phrase_pattern = r"\b\d{1,2}(?::\d{2})?(?:\s*(?:am|pm))?\b" 
+    # Regex for a date component (e.g., "today", "tomorrow", "june 25th", "6/25")
+    date_phrase_pattern = r"\b(?:today|tomorrow|yesterday|next\s+\w+|last\s+\w+|mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?|\d{1,2}[/\-]\d{1,2}(?:[/\-]\d{2,4})?|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?(?:,\s*\d{4})?)\b"
+
+
+    time_search_patterns = [
+        # Date followed by "at/on" time: "tomorrow at 9am"
+        (rf"({date_phrase_pattern})\s+(?:at|on)\s+({time_phrase_pattern})", "date_at_time"),
+        # Time followed by "on" date: "9am on tomorrow" (less common but possible)
+        (rf"({time_phrase_pattern})\s+on\s+({date_phrase_pattern})", "time_on_date"),
+        # Date followed by time (no preposition): "tomorrow 9am"
+        (rf"({date_phrase_pattern})\s*({time_phrase_pattern})", "date_time"),
+        # Time followed by date (no preposition): "9am tomorrow"
+        (rf"({time_phrase_pattern})\s*({date_phrase_pattern})", "time_date"),
+        # "in X units": "in 5 minutes", "in 1 hour"
+        (r"in\s+\d+\s*(?:second|seconds|sec|s|minute|minutes|min|mins|hour|hours|hr|hrs|day|days|week|weeks|wk|wks)\b", "in_relative"),
+        # "X units": "5 minutes", "1 hour" (This must be after "in X units" to prefer "in")
+        (r"\d+\s*(?:second|seconds|sec|s|minute|minutes|min|mins|hour|hours|hr|hrs|day|days|week|weeks|wk|wks)\b", "relative_alone"),
+        # Time-only: "10am", "22:30"
+        (rf"({time_phrase_pattern})", "time_only"),
+        # Date-only: "tomorrow", "June 25th"
+        (rf"({date_phrase_pattern})", "date_only"),
+    ]
+
+    matched_time_substring = None
+    for pattern_regex_str, pattern_name in time_search_patterns:
+        # Use re.search because the time pattern might not be at the very beginning
+        match = re.search(pattern_regex_str, text_for_parsing, re.IGNORECASE)
+        if match:
+            # We found a potential time string. Try to parse it.
+            # The full matched string is match.group(0)
+            temp_time_string = match.group(0).strip()
+            
+            logger.debug(f"handle_reminder_command: Attempting to parse time from '{temp_time_string}' using pattern '{pattern_name}'")
+            parsed_dt_candidate = parse_time_string_to_datetime(temp_time_string, current_time_for_parsing)
+            
+            if parsed_dt_candidate:
+                scheduled_time = parsed_dt_candidate
+                matched_time_substring = temp_time_string
+                # The message is whatever is left after removing the time substring.
+                # Use replace(..., 1) to remove only the first occurrence to avoid removing
+                # identical strings that are part of the message content.
+                reminder_message = text_for_parsing.replace(matched_time_substring, "", 1).strip()
+                logger.debug(f"handle_reminder_command: Successfully parsed time: '{matched_time_substring}'. Remaining message: '{reminder_message}'")
+                break # Time found and processed, exit loop
+            else:
+                logger.debug(f"handle_reminder_command: parse_time_string_to_datetime failed for '{temp_time_string}'. Trying next pattern.")
+
+    # If a preposition (to/that/about) exists, and we didn't find time before it,
+    # it means the message is *before* the preposition and the time is *after*.
+    # This covers "remind to call John in 1 hour" where "to" is the key separator.
+    if not scheduled_time:
+        match_with_preposition = re.match(r"(.+?)\s+(?:to|that|about)\s+(.*)", text_for_parsing, re.IGNORECASE)
+        if match_with_preposition:
+            message_candidate = match_with_preposition.group(1).strip()
+            time_candidate = match_with_preposition.group(2).strip()
+            
+            logger.debug(f"handle_reminder_command: No time found yet. Attempting preposition method. Message candidate: '{message_candidate}', Time candidate: '{time_candidate}'")
+            parsed_dt = parse_time_string_to_datetime(time_candidate, current_time_for_parsing)
+            
+            if parsed_dt:
+                scheduled_time = parsed_dt
+                reminder_message = message_candidate
+                matched_time_substring = time_candidate # For consistency in logging
+                logger.debug(f"handle_reminder_command: SUCCESS - Preposition method. Time='{time_candidate}', Message='{message_candidate}'")
+            else:
+                logger.debug(f"handle_reminder_command: Preposition method failed to parse time from '{time_candidate}'.")
+    
+    
+    # If after all attempts, no time was parsed:
+    if not scheduled_time:
+        logger.debug(f"handle_reminder_command: No scheduled_time parsed after all attempts for: '{text_for_parsing}'. Sending error message.")
+        await say_function(channel=channel_id, text=f"Sorry <@{user_id}>, I couldn't understand *when* you want to be reminded from your command: '{text_after_mention}'. Please specify a time (e.g., `in 10 minutes`, `at 3:00 PM`, `tomorrow at 9am`, `on Monday`, `today 12:45pm`, `14:30`). Type `remind help` for more examples.", ephemeral=True)
+        return
+
+    # Final cleanup of reminder message (remove any leading/trailing prepositions if they are there, and standardize whitespace)
+    reminder_message = re.sub(r"^(?:to|that|about)\s+", "", reminder_message, flags=re.IGNORECASE).strip()
+    reminder_message = re.sub(r"\s+", " ", reminder_message).strip() # Standardize whitespace
+    
+    # If message is still empty after removing time and prepositions, prompt user
+    if not reminder_message:
+        logger.debug(f"handle_reminder_command: Reminder message is empty after all parsing and stripping. Prompting for message.")
+        await say_function(channel=channel_id, text=f"What do you want me to remind you about, <@{user_id}>? I understood the time as {scheduled_time.strftime('%I:%M %p %Z')}.", ephemeral=True)
+        return
+
+    logger.debug(f"handle_reminder_command: Final parsed scheduled_time: {scheduled_time}")
+    logger.debug(f"handle_reminder_command: Final reminder_message: '{reminder_message}'")
+    logger.debug(f"handle_reminder_command: Final target_channel_id: '{target_channel_id}'")
+    logger.debug(f"handle_reminder_command: Final target_user_id: '{target_user_id}'")
+
+
+    # Final call to set the reminder
+    await set_new_reminder(
+        message=reminder_message,
+        scheduled_time=scheduled_time,
+        target_channel=target_channel_id,
+        user_id=target_user_id,
+        say_function=say_function
+    )
