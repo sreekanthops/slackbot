@@ -9,34 +9,40 @@ logger = logging.getLogger(__name__)
 
 reminders_store = {}
 next_reminder_id = 1
-slack_client = None
+slack_client = None # This will be set by initialize_reminder_system
 
 # Define your bot's timezone from environment variable, default to UTC for safety if not set
-# CRITICAL: Ensure BOT_TIMEZONE is set to "Asia/Kolkata" in your main.py or environment.
-BOT_TIMEZONE_STR = os.getenv("BOT_TIMEZONE", "UTC")
-try:
-    BOT_TIMEZONE = pytz.timezone(BOT_TIMEZONE_STR)
-    logger.info(f"Bot timezone set to: {BOT_TIMEZONE.tzname(datetime.now())} ({BOT_TIMEZONE_STR})")
-except pytz.UnknownTimeZoneError:
-    logger.error(f"Unknown BOT_TIMEZONE specified: {BOT_TIMEZONE_STR}. Defaulting to UTC.")
-    BOT_TIMEZONE = pytz.timezone("UTC")
-
+# This string should be set by main.py based on its environment variable
+BOT_TIMEZONE_STR = os.getenv("BOT_TIMEZONE", "UTC") 
+BOT_TIMEZONE = pytz.timezone("UTC") # Default, will be updated by initialize_reminder_system
 
 def initialize_reminder_system(client):
-    global slack_client
-    slack_client = client
-    logger.info("Reminder system initialized.")
-    asyncio.create_task(check_reminders_loop())
+    global slack_client, BOT_TIMEZONE
+    if slack_client is None: # Only initialize if not already set
+        slack_client = client
+        
+        # Ensure BOT_TIMEZONE is properly set up here, in case main.py already passed the string
+        try:
+            BOT_TIMEZONE = pytz.timezone(BOT_TIMEZONE_STR)
+            logger.info(f"Reminder system initialized. Bot timezone set to: {BOT_TIMEZONE.tzname(datetime.now())} ({BOT_TIMEZONE_STR})")
+        except pytz.UnknownTimeZoneError:
+            logger.error(f"Unknown BOT_TIMEZONE specified: {BOT_TIMEZONE_STR}. Defaulting to UTC for reminder system.")
+            BOT_TIMEZONE = pytz.timezone("UTC")
+
+        # Start the reminder checking loop as a background task
+        asyncio.create_task(check_reminders_loop())
+    else:
+        logger.info("Reminder system already initialized.")
 
 async def set_new_reminder(message: str, scheduled_time: datetime, target_channel: str, user_id: str, say_function):
     global next_reminder_id
 
-    # Ensure scheduled_time is timezone-aware in BOT_TIMEZONE first if it's naive
+    # Ensure scheduled_time is timezone-aware in BOT_TIMEZONE if it's naive
     if scheduled_time.tzinfo is None or scheduled_time.tzinfo.utcoffset(scheduled_time) is None:
         scheduled_time = BOT_TIMEZONE.localize(scheduled_time)
         logger.debug(f"set_new_reminder: Naive scheduled_time localized to BOT_TIMEZONE: {scheduled_time}")
     
-    # Convert to UTC for storage and consistent comparison
+    # Convert to UTC for storage and consistent comparison (best practice)
     scheduled_time_utc = scheduled_time.astimezone(pytz.utc)
 
     now_utc = datetime.now(pytz.utc)
@@ -44,9 +50,11 @@ async def set_new_reminder(message: str, scheduled_time: datetime, target_channe
     logger.debug(f"set_new_reminder: Comparing scheduled_time_utc ({scheduled_time_utc}) vs now_utc ({now_utc})")
     logger.debug(f"set_new_reminder: Is scheduled_time_utc <= now_utc? {scheduled_time_utc <= now_utc}")
 
-    if scheduled_time_utc <= now_utc:
-        logger.warning(f"set_new_reminder: Attempted to set reminder in the past. Scheduled UTC: {scheduled_time_utc}, Current UTC: {now_utc}")
-        await say_function(channel=user_id, text=f"Sorry <@{user_id}>, I can't set a reminder for a time in the past. Please try again with a future time.", ephemeral=True)
+    # Check if the scheduled time is in the past (allow a small buffer for processing time)
+    # Give a 5-second buffer to account for network latency/processing time
+    if scheduled_time_utc <= now_utc + timedelta(seconds=5): 
+        logger.warning(f"set_new_reminder: Attempted to set reminder in the past or too soon. Scheduled UTC: {scheduled_time_utc}, Current UTC: {now_utc}")
+        await say_function(channel=user_id, text=f"Sorry <@{user_id}>, I can't set a reminder for a time in the past or too soon. Please try again with a future time.", ephemeral=True)
         return False
 
     reminder_id = f"reminder_{next_reminder_id}"
@@ -58,19 +66,23 @@ async def set_new_reminder(message: str, scheduled_time: datetime, target_channe
         "scheduled_time": scheduled_time_utc, # Stored in UTC
         "target_channel": target_channel,
         "user_id": user_id,
-        "set_at": datetime.now(pytz.utc)
+        "set_at": datetime.now(pytz.utc).isoformat() # Store set_at as ISO format string
     }
     reminders_store[reminder_id] = new_reminder
     logger.info(f"Reminder set: {new_reminder}")
 
+    # Get user's local timezone aware datetime for display
     user_local_time_for_display = await get_user_timezone_aware_datetime(user_id, scheduled_time_utc) 
     formatted_time = user_local_time_for_display.strftime("%A, %B %d, %Y at %I:%M %p %Z")
 
     confirmation_message = f"Got it! I'll remind <@{user_id}> about '{message}' on {formatted_time}."
     if target_channel != user_id:
+        # If target channel is a public/private channel (starts with C or G for group DMs/MPIMs)
         if target_channel.startswith('C') or target_channel.startswith('G'): 
              confirmation_message = f"Got it! I'll remind <@{user_id}> (and post in <#{target_channel}>) about '{message}' on {formatted_time}."
     
+    # Send ephemeral confirmation to the user who invoked the command, in their current channel
+    # The `say_function` is usually `app.client.chat_postEphemeral` or similar that can target the `channel` and `ephemeral` args
     await say_function(channel=user_id, text=confirmation_message, ephemeral=True) 
     logger.info(f"Confirmation sent for reminder ID {reminder_id}.")
     return True
@@ -78,11 +90,20 @@ async def set_new_reminder(message: str, scheduled_time: datetime, target_channe
 
 async def check_reminders_loop():
     while True:
-        await asyncio.sleep(1)
+        await asyncio.sleep(10) # Check every 10 seconds to reduce load
         now_utc = datetime.now(pytz.utc)
         
         reminders_to_trigger_ids = []
+        # Create a list copy to allow modification of reminders_store during iteration
         for reminder_id, reminder in list(reminders_store.items()):
+            # Ensure 'scheduled_time' is a datetime object, not a string if loaded from persistence
+            if isinstance(reminder["scheduled_time"], str):
+                try:
+                    reminder["scheduled_time"] = datetime.fromisoformat(reminder["scheduled_time"]).replace(tzinfo=pytz.utc)
+                except ValueError:
+                    logger.error(f"Invalid scheduled_time format for reminder {reminder_id}: {reminder['scheduled_time']}")
+                    continue # Skip this reminder if time is malformed
+
             if now_utc >= reminder["scheduled_time"]:
                 reminders_to_trigger_ids.append(reminder_id)
         
@@ -95,21 +116,30 @@ async def send_reminder(reminder_id):
         reminder = reminders_store[reminder_id]
         message = reminder["message"]
         channel = reminder["target_channel"]
-        user_id = reminder["user_id"]
+        user_id = reminder["user_id"] # User to be mentioned in the reminder
+
+        if slack_client is None:
+            logger.error(f"Slack client not initialized when trying to send reminder {reminder_id}. Cannot send reminder.")
+            return
 
         try:
+            # Use slack_client directly for chat_postMessage
             await slack_client.chat_postMessage(
                 channel=channel,
                 text=f"🔔 Reminder for <@{user_id}>: {message}"
             )
             logger.info(f"Reminder '{reminder_id}' sent for '{message}' to {channel}.")
-            del reminders_store[reminder_id]
+            del reminders_store[reminder_id] # Remove after sending
         except Exception as e:
             logger.error(f"Error sending reminder '{reminder_id}' to {channel}: {e}", exc_info=True)
     else:
         logger.warning(f"Attempted to send non-existent reminder {reminder_id}.")
 
 async def get_user_timezone_aware_datetime(user_id: str, utc_datetime: datetime) -> datetime:
+    """
+    Fetches a user's timezone from Slack and converts a UTC datetime to that timezone.
+    Falls back to bot's configured timezone if user's cannot be determined.
+    """
     logger.debug(f"get_user_timezone_aware_datetime: Input UTC datetime: {utc_datetime}")
     if not slack_client:
         logger.warning("Slack client not initialized for timezone lookup. Returning BOT_TIMEZONE datetime.")
@@ -134,6 +164,7 @@ async def get_user_timezone_aware_datetime(user_id: str, utc_datetime: datetime)
             
             if tz_offset_sec is not None:
                 offset_minutes = int(tz_offset_sec / 60)
+                # pytz.FixedOffset creates a timezone object for a fixed UTC offset
                 fixed_offset_tz = pytz.FixedOffset(offset_minutes) 
                 local_dt = utc_datetime.astimezone(fixed_offset_tz)
                 logger.debug(f"get_user_timezone_aware_datetime: Converted to fixed offset '{offset_minutes} min': {local_dt}")
@@ -149,6 +180,7 @@ async def get_user_timezone_aware_datetime(user_id: str, utc_datetime: datetime)
 # --- TIME PARSING HELPER FUNCTIONS ---
 
 def _parse_time_of_day_component(time_str: str) -> time | None:
+    """Parses a string like '2pm', '14:30', '9:00' into a datetime.time object."""
     time_str = time_str.lower().strip().replace(" ", "") # Remove all spaces for parsing
     logger.debug(f"_parse_time_of_day_component received: '{time_str}' (cleaned)")
 
@@ -162,7 +194,7 @@ def _parse_time_of_day_component(time_str: str) -> time | None:
     for fmt in formats_to_try:
         try:
             if fmt == "%I%p":
-                # Handle cases like "2pm" by adding ":00" for strptime
+                # Handle cases like "2pm" by adding ":00" for strptime, requires 'am' or 'pm'
                 if re.fullmatch(r"\d{1,2}(?:am|pm)", time_str):
                     parsed_time = datetime.strptime(f"{time_str[:-2]}:00{time_str[-2:]}", "%I:%M%p").time()
                     logger.debug(f"_parse_time_of_day_component matched '{time_str}' with '{fmt}' -> {parsed_time}")
@@ -170,7 +202,7 @@ def _parse_time_of_day_component(time_str: str) -> time | None:
                 else:
                     continue # Skip to next format if it doesn't match the specific regex for %I%p
             elif fmt == "%H":
-                # Handle cases like "14" by adding ":00" for strptime
+                # Handle cases like "14" by adding ":00" for strptime, requires only digits
                 if re.fullmatch(r"\d{1,2}", time_str):
                     parsed_time = datetime.strptime(f"{time_str}:00", "%H:%M").time()
                     logger.debug(f"_parse_time_of_day_component matched '{time_str}' with '{fmt}' -> {parsed_time}")
@@ -188,6 +220,10 @@ def _parse_time_of_day_component(time_str: str) -> time | None:
     return None
 
 def _parse_date_component(date_str: str, base_datetime: datetime) -> date | None:
+    """
+    Parses a string like 'today', 'tomorrow', 'next monday', '6/25', 'june 25th 2024' into a datetime.date object.
+    `base_datetime` should be timezone-aware (bot's timezone) for accurate "today/tomorrow" calculations.
+    """
     date_str = date_str.lower().strip()
     logger.debug(f"_parse_date_component received: '{date_str}'")
     
@@ -201,7 +237,7 @@ def _parse_date_component(date_str: str, base_datetime: datetime) -> date | None
         logger.debug(f"_parse_date_component: matched 'tomorrow' -> {parsed_date}")
         return parsed_date
     elif date_str == "yesterday": 
-        parsed_date = today_date - timedelta(days=1)
+        parsed_date = today_date - timedelta(days=1) # Less common for reminders, but included
         logger.debug(f"_parse_date_component: matched 'yesterday' -> {parsed_date}")
         return parsed_date
 
@@ -209,6 +245,7 @@ def _parse_date_component(date_str: str, base_datetime: datetime) -> date | None
         "monday": 0, "tuesday": 1, "wednesday": 2, "thursday": 3,
         "friday": 4, "saturday": 5, "sunday": 6
     }
+    # Adjusted regex to handle "next" or just weekday name
     weekday_match = re.match(r"^(?:next\s+)?(monday|tuesday|wednesday|thursday|friday|saturday|sunday)$", date_str)
     if weekday_match:
         target_day_name = weekday_match.group(1)
@@ -273,28 +310,31 @@ def _parse_date_component(date_str: str, base_datetime: datetime) -> date | None
     return None
 
 def _parse_relative_time_delta(value: int, unit: str) -> timedelta | None:
+    """Parses a numeric value and unit into a timedelta object (e.g., 5, "minutes")."""
     unit = unit.lower().strip()
     logger.debug(f"_parse_relative_time_delta: Value='{value}', Unit='{unit}'")
-    if unit in ["second", "seconds", "sec", "s"]: # Added 's' and 'sec'
+    if unit in ["second", "seconds", "sec", "s"]: 
         return timedelta(seconds=value)
-    elif unit in ["minute", "minutes", "min", "mins"]: # Added 'min', 'mins'
+    elif unit in ["minute", "minutes", "min", "mins"]: 
         return timedelta(minutes=value)
-    elif unit in ["hour", "hours", "hr", "hrs"]: # Added 'hr', 'hrs'
+    elif unit in ["hour", "hours", "hr", "hrs"]: 
         return timedelta(hours=value)
     elif unit in ["day", "days"]:
         return timedelta(days=value)
-    elif unit in ["week", "weeks", "wk", "wks"]: # Added 'wk', 'wks'
+    elif unit in ["week", "weeks", "wk", "wks"]: 
         return timedelta(weeks=value)
     logger.debug(f"_parse_relative_time_delta: Unrecognized relative time unit: {unit}")
     return None
 
 # --- Main Time String Parser ---
 def parse_time_string_to_datetime(time_string: str, current_datetime_input: datetime) -> datetime | None:
-    # Do not strip all spaces here, as "in 5 minutes" relies on it.
-    # Instead, each regex will handle its own leading/trailing spaces.
+    """
+    Parses a natural language time string into a timezone-aware datetime object.
+    `current_datetime_input` should be timezone-aware (bot's timezone) as a reference.
+    """
     time_string_lower = time_string.lower().strip() 
     
-    # Ensure current_datetime_input is localized to BOT_TIMEZONE for consistent parsing base
+    # Ensure current_datetime is localized to BOT_TIMEZONE for consistent parsing base
     if current_datetime_input.tzinfo is None or current_datetime_input.tzinfo.utcoffset(current_datetime_input) is None:
         current_datetime = BOT_TIMEZONE.localize(current_datetime_input)
     else:
@@ -304,7 +344,7 @@ def parse_time_string_to_datetime(time_string: str, current_datetime_input: date
 
     # Define common patterns for date and time phrases locally within this function
     # Regex for a time component (e.g., "2pm", "14:30")
-    time_phrase_pattern = r"\b(\d{1,2}(?::\d{2})?(?:\s*(?:am|pm))?)\b" 
+    time_phrase_pattern = r"\b(?:\d{1,2}(?::\d{2})?(?:\s*(?:am|pm))?)\b" 
     
     # Regex for a date component (e.g., "today", "tomorrow", "june 25th", "6/25")
     date_phrase_pattern = r"\b(?:today|tomorrow|yesterday|next\s+\w+|last\s+\w+|mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?|\d{1,2}[/\-]\d{1,2}(?:[/\-]\d{2,4})?|(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?(?:,\s*\d{4})?)\b"
@@ -399,7 +439,9 @@ def parse_time_string_to_datetime(time_string: str, current_datetime_input: date
         logger.debug(f"parse_time_string_to_datetime: Time-only initial datetime: {scheduled_datetime}")
 
         # If the parsed time (e.g., 10 AM) is <= current time (e.g., 10:05 AM), assume next day
-        if scheduled_datetime <= current_datetime:
+        # Compare as if both are just times on the current day, then adjust date
+        if scheduled_datetime.time() <= current_datetime.time(): # Only compare time part if on same date
+             # If the time has passed on the current day, set for tomorrow
             scheduled_datetime += timedelta(days=1)
             logger.debug(f"parse_time_string_to_datetime: Time-only '{time_string_lower}' passed today, moved to tomorrow. Result: {scheduled_datetime}")
         else:
@@ -415,8 +457,8 @@ def parse_time_string_to_datetime(time_string: str, current_datetime_input: date
         logger.debug(f"parse_time_string_to_datetime: Date-only initial datetime (with default time): {final_dt}")
         
         # If the date is today and default time (9 AM) has passed, move to next day
-        current_time_at_default_hour = current_datetime.replace(hour=default_time.hour, minute=default_time.minute, second=0, microsecond=0)
-        if final_dt <= current_time_at_default_hour: # This check needs to be against current_datetime, not a modified one
+        # Ensure comparison is done with timezone awareness
+        if final_dt.date() == current_datetime.date() and final_dt.time() <= current_datetime.time():
             final_dt += timedelta(days=1)
             logger.debug(f"parse_time_string_to_datetime: Date-only '{time_string_lower}' parsed, default time (9AM) passed today, moved to next day. Result: {final_dt}")
         else:
@@ -427,15 +469,16 @@ def parse_time_string_to_datetime(time_string: str, current_datetime_input: date
     return None
 
 async def handle_reminder_command(text_after_mention: str, user_id: str, channel_id: str, say_function):
+    """
+    Handles incoming Slack reminder commands (e.g., `@bot remind me in 5 min to drink water`).
+    Parses the command, extracts time and message, and sets the reminder.
+    """
     logger.debug(f"handle_reminder_command: Received text_after_mention='{text_after_mention}' from user='{user_id}' in channel='{channel_id}'")
 
     original_command_text_lower = text_after_mention.strip().lower()
 
-    if original_command_text_lower in ["remind", "reminders", "reminder"]:
-        logger.info(f"handle_reminder_command: Bare '{original_command_text_lower}' command received. Redirecting to 'help' display.")
-        original_command_text_lower = "help"
-    
-    if original_command_text_lower == "help":
+    if original_command_text_lower in ["remind", "reminders", "reminder", "help"]: # Included "help" explicitly
+        logger.info(f"handle_reminder_command: Bare '{original_command_text_lower}' command received. Displaying help.")
         help_blocks = [
             {
                 "type": "section",
@@ -452,7 +495,7 @@ async def handle_reminder_command(text_after_mention: str, user_id: str, channel
                                 "`remind me in 5 minutes to take a break`\n"
                                 "`remind #channel tomorrow at 10 AM to start daily standup`\n"
                                 "`remind <@someone> on June 25th 2PM to send the report`\n"
-                                "`remind to call John in 1 hour` (defaults to your DM)\n"
+                                "`remind to call John in 1 hour` (defaults to your DM if no target specified)\n"
                                 "`remind today 12:45pm to eat lunch`\n" 
                                 "`remind tomorrow 9am to do standup`\n" 
                                 "`remind 22:30 to finish report`\n" 
@@ -467,7 +510,7 @@ async def handle_reminder_command(text_after_mention: str, user_id: str, channel
                 "text": {
                     "type": "mrkdwn",
                     "text": "*Quick Reminders (Click a button):*\n"
-                                "_(These will remind you in your *personal Slack DM*)_"
+                                "_(These will open a form to let you specify what to remind)_"
                 }
             },
             {
@@ -475,43 +518,37 @@ async def handle_reminder_command(text_after_mention: str, user_id: str, channel
                 "elements": [
                     { 
                         "type": "button",
-                        "text": {"type": "plain_text", "text": "5 sec", "emoji": True},
-                        "value": "5_sec_quick_reminder", 
-                        "action_id": "quick_reminder_5_sec"
-                    },
-                    {
-                        "type": "button",
-                        "text": {"type": "plain_text", "text": "5 min", "emoji": True},
-                        "value": "5_min_quick_reminder",
+                        "text": {"type": "plain_text", "text": "In 5 min", "emoji": True},
+                        "value": "5_min_quick_reminder", 
                         "action_id": "quick_reminder_5_min"
                     },
                     {
                         "type": "button",
-                        "text": {"type": "plain_text", "text": "15 min", "emoji": True},
+                        "text": {"type": "plain_text", "text": "In 15 min", "emoji": True},
                         "value": "15_min_quick_reminder",
                         "action_id": "quick_reminder_15_min"
                     },
                     {
                         "type": "button",
-                        "text": {"type": "plain_text", "text": "1 hour", "emoji": True},
+                        "text": {"type": "plain_text", "text": "In 1 hour", "emoji": True},
                         "value": "1_hour_quick_reminder",
                         "action_id": "quick_reminder_1_hour"
                     },
                     {
                         "type": "button",
-                        "text": {"type": "plain_text", "text": "6 hours", "emoji": True},
+                        "text": {"type": "plain_text", "text": "In 6 hours", "emoji": True},
                         "value": "6_hours_quick_reminder",
                         "action_id": "quick_reminder_6_hours"
                     },
                     {
                         "type": "button",
-                        "text": {"type": "plain_text", "text": "12 hours", "emoji": True},
-                        "value": "12_hours_quick_reminder",
-                        "action_id": "quick_reminder_12_hours"
+                        "text": {"type": "plain_text", "text": "Tomorrow 9 AM", "emoji": True},
+                        "value": "9am_tomorrow_quick_reminder",
+                        "action_id": "quick_reminder_0_9am" # 0 for value as it's not a duration
                     },
                     {
                         "type": "button",
-                        "text": {"type": "plain_text", "text": "1 day", "emoji": True},
+                        "text": {"type": "plain_text", "text": "In 1 day", "emoji": True},
                         "value": "1_day_quick_reminder",
                         "action_id": "quick_reminder_1_day"
                     }
@@ -524,17 +561,13 @@ async def handle_reminder_command(text_after_mention: str, user_id: str, channel
         return
 
     # If not a bare command, proceed with parsing the full command.
-    target_channel_id = user_id
-    target_user_id = user_id
-
+    target_channel_id = user_id # Default target channel is the user's DM
+    # user_id variable will be used as the person to be mentioned in the reminder itself
+    
     # Make a mutable copy for parsing, ensuring we start with the original input
     initial_text_for_parsing = text_after_mention.strip()
     logger.debug(f"handle_reminder_command: Initial text_for_parsing (after 'help' check)='{initial_text_for_parsing}'")
 
-    # --- REVISED LOGIC FOR STRIPPING INITIAL COMMAND WORD & TARGET ---
-    # This captures the command, optional target, and the remaining command body.
-    # The `text_for_parsing` will be the actual command body to process.
-    
     # Regex to capture optional "remind/reminder/reminders" followed by optional target, then the rest.
     # Group 1: command word (e.g., "remind")
     # Group 2: target (e.g., "me", "#channel", "<@user>")
@@ -544,8 +577,7 @@ async def handle_reminder_command(text_after_mention: str, user_id: str, channel
     text_for_parsing = initial_text_for_parsing # Default to original if no match
     
     if command_and_target_pattern:
-        # parsed_command_word = command_and_target_pattern.group(1) # Not strictly needed
-        parsed_target_string = command_and_target_pattern.group(2) # e.g., "me", "#channel", "<@user>"
+        parsed_target_string = command_and_target_pattern.group(2) 
         text_for_parsing = command_and_target_pattern.group(3).strip() # This is the actual time/message part
         
         logger.debug(f"handle_reminder_command: Command/target matched. Target='{parsed_target_string}'. Remaining text_for_parsing='{text_for_parsing}'")
@@ -554,17 +586,24 @@ async def handle_reminder_command(text_after_mention: str, user_id: str, channel
             parsed_target_string = parsed_target_string.lower()
             if parsed_target_string == "me":
                 logger.debug(f"handle_reminder_command: Explicit 'me' target. Reminder will go to user's DM.")
+                target_channel_id = user_id
             elif parsed_target_string.startswith('#'):
                 channel_name = parsed_target_string[1:]
                 try:
+                    if slack_client is None:
+                        logger.error("Slack client not initialized for channel lookup in handle_reminder_command.")
+                        await say_function(channel=channel_id, text="Sorry, an internal error occurred (Slack client not ready).", ephemeral=True)
+                        return
+
+                    # Fetch all channels (public and private) and find by normalized name
                     response = await slack_client.conversations_list(types="public_channel,private_channel")
-                    found_channel = None
+                    found_channel_id = None
                     for c in response["channels"]:
                         if c["name_normalized"] == channel_name:
-                            found_channel = c["id"]
+                            found_channel_id = c["id"]
                             break
-                    if found_channel:
-                        target_channel_id = found_channel
+                    if found_channel_id:
+                        target_channel_id = found_channel_id
                         logger.debug(f"handle_reminder_command: Explicit channel target: '{channel_name}' -> '{target_channel_id}'.")
                     else:
                         await say_function(channel=channel_id, text=f"Sorry <@{user_id}>, I couldn't find a channel named `#{channel_name}`. Please make sure the bot is in the channel if it's private.")
@@ -574,160 +613,56 @@ async def handle_reminder_command(text_after_mention: str, user_id: str, channel
                     await say_function(channel=channel_id, text=f"Error resolving channel `#{channel_name}`. Please try again.")
                     return
             elif parsed_target_string.startswith('<@'):
-                target_user_id = parsed_target_string.strip('<@>')
-                target_channel_id = target_user_id 
-                logger.debug(f"handle_reminder_command: Explicit user mention target: <@{target_user_id}>. Reminder will go to their DM.")
+                # When a user is mentioned, the reminder message itself goes to their DM
+                # and mentions them. The original user is still the one who set it.
+                target_user_id_mentioned = parsed_target_string.strip('<@>')
+                target_channel_id = target_user_id_mentioned # Reminder message goes to mentioned user's DM
+                user_id = target_user_id_mentioned # The mentioned user is the recipient of the reminder
+                logger.debug(f"handle_reminder_command: Explicit user mention target: <@{target_user_id_mentioned}>. Reminder will go to their DM and mention them.")
         else:
             logger.debug(f"handle_reminder_command: No explicit target keyword found after command. Defaulting to 'me'.")
+            # target_channel_id and user_id remain default (original user's DM)
     else:
         logger.debug(f"handle_reminder_command: No initial command word or target pattern detected. Proceeding with full text_after_mention.")
         # `text_for_parsing` remains `initial_text_for_parsing` as set above.
 
+    # Extract time string and reminder message
+    # Look for "at <time>", "on <date>", "in <duration>"
+    time_phrases = [
+        # Note: (?:...) creates a non-capturing group.
+        # This makes the main match group (match.group(1)) contain only the relevant time string.
+        r"(?:at|on)\s+(" + time_phrase_pattern + r"(?:\s+(?:on|for)\s+)?" + date_phrase_pattern + r")", # at <time> on <date> / at <time> for <date>
+        r"(?:at|on)\s+(" + date_phrase_pattern + r"(?:\s+(?:at|for)\s+)?" + time_phrase_pattern + r")", # at <date> at <time> / at <date> for <time>
+        r"(?:at|on)\s+(" + time_phrase_pattern + r")", # at <time>
+        r"(?:at|on)\s+(" + date_phrase_pattern + r")", # on <date>
+        r"(in\s+\d+\s*(?:second|seconds|sec|s|minute|minutes|min|mins|hour|hours|hr|hrs|day|days|week|weeks|wk|wks)\b)" # in <duration>
+    ]
 
-    logger.debug(f"handle_reminder_command: Final text_for_parsing for time/message extraction='{text_for_parsing}'")
+    time_string_found = None
+    reminder_message = text_for_parsing # Default to full text, then remove time part
 
-    scheduled_time = None
-    reminder_message = ""
-    
-    # Get current time in BOT_TIMEZONE for parsing relative times correctly
-    current_time_for_parsing = datetime.now(BOT_TIMEZONE)
+    for pattern in time_phrases:
+        match = re.search(pattern, text_for_parsing, re.IGNORECASE)
+        if match:
+            time_string_found = match.group(1).strip()
+            # Remove the time string part from the reminder_message
+            reminder_message = text_for_parsing.replace(match.group(0), "").strip()
+            break # Found a time phrase, stop searching
 
-    # --- REVISED MESSAGE/TIME EXTRACTION LOGIC ---
-    # This logic aims to find a time phrase first and then define the message.
-    
-    # Pattern: 'to <message> <time_phrase>'
-    match_to_message_time = re.match(r"to\s+(.+)\s+(?:at|on|in)\s+(.+)", text_for_parsing, re.IGNORECASE)
-    if match_to_message_time:
-        reminder_message = match_to_message_time.group(1).strip()
-        time_string = match_to_message_time.group(2).strip()
-        scheduled_time = parse_time_string_to_datetime(time_string, current_time_for_parsing)
-        logger.debug(f"handle_reminder_command: Matched 'to <message> <time_phrase>'. Message='{reminder_message}', Time_string='{time_string}'")
+    if not time_string_found:
+        await say_function(channel=channel_id, text=f"Sorry <@{user_id}>, I couldn't understand when to set the reminder. Please specify a time or date, e.g., `remind me in 5 minutes to take a break` or `remind tomorrow at 9am to do standup`.", ephemeral=True)
+        return
 
-    if not scheduled_time:
-        # Pattern: '<time_phrase> to <message>'
-        match_time_to_message = re.match(r"(.+)\s+to\s+(.+)", text_for_parsing, re.IGNORECASE)
-        if match_time_to_message:
-            time_string_potential = match_time_to_message.group(1).strip()
-            # Try to parse the time_string_potential. If it works, then this pattern holds.
-            temp_scheduled_time = parse_time_string_to_datetime(time_string_potential, current_time_for_parsing)
-            if temp_scheduled_time:
-                scheduled_time = temp_scheduled_time
-                reminder_message = match_time_to_message.group(2).strip()
-                logger.debug(f"handle_reminder_command: Matched '<time_phrase> to <message>'. Time_string='{time_string_potential}', Message='{reminder_message}'")
-            else:
-                logger.debug(f"handle_reminder_command: Failed to parse time from '{time_string_potential}' in '<time_phrase> to <message>' pattern.")
+    # If the message is empty after parsing out time, provide a default
+    if not reminder_message or reminder_message.lower() in ["to", "that", "about"]:
+        reminder_message = "something" # Default message if only time was specified
 
+    logger.debug(f"handle_reminder_command: Time string found='{time_string_found}', Reminder message='{reminder_message}'")
 
-    if not scheduled_time:
-        # Fallback 1: 'at/on/in <time_phrase> <message>' (implies message is after time)
-        match_time_then_message_prefix = re.match(r"(?:at|on|in)\s+(.+?)\s+(.+)", text_for_parsing, re.IGNORECASE)
-        if match_time_then_message_prefix:
-            potential_time_string = match_time_then_message_prefix.group(1).strip()
-            temp_scheduled_time = parse_time_string_to_datetime(potential_time_string, current_time_for_parsing)
-            if temp_scheduled_time:
-                scheduled_time = temp_scheduled_time
-                reminder_message = match_time_then_message_prefix.group(2).strip()
-                logger.debug(f"handle_reminder_command: Matched 'at/on/in <time_phrase> <message>'. Time_string='{potential_time_string}', Message='{reminder_message}'")
-            else:
-                logger.debug(f"handle_reminder_command: Failed to parse time from '{potential_time_string}' in 'at/on/in <time_phrase> <message>' pattern.")
+    # Pass current time localized to BOT_TIMEZONE for consistent parsing base
+    scheduled_time = parse_time_string_to_datetime(time_string_found, datetime.now(BOT_TIMEZONE))
 
-    if not scheduled_time:
-        # Fallback 2: General match for a time phrase anywhere, assume remainder is message
-        # This is the least specific, and should ideally be last.
-        # It tries to find any time phrase, then takes whatever is left as the message.
-        # It's difficult to robustly extract "message" vs "time" if no clear "to" is present.
-        # For simplicity, if a time is found, and there's other text, assume it's the message.
-        # This can be refined later if needed.
-        
-        # Split the text by potential time phrases and try to parse
-        # This is a bit more complex. Let's try iterating through parts.
-
-        # Heuristic: if 'to' is present, it's usually 'to <message> <time>' or '<time> to <message>'
-        if " to " in text_for_parsing:
-            parts = text_for_parsing.split(" to ", 1)
-            # Try parsing time from first part, rest is message
-            time_string_candidate_1 = parts[0].strip()
-            temp_scheduled_time = parse_time_string_to_datetime(time_string_candidate_1, current_time_for_parsing)
-            if temp_scheduled_time:
-                scheduled_time = temp_scheduled_time
-                reminder_message = parts[1].strip()
-                logger.debug(f"handle_reminder_command: Heuristic (time before 'to'). Message='{reminder_message}', Time='{time_string_candidate_1}'")
-            else:
-                # Try parsing time from second part, first part is message
-                time_string_candidate_2 = parts[1].strip()
-                temp_scheduled_time = parse_time_string_to_datetime(time_string_candidate_2, current_time_for_parsing)
-                if temp_scheduled_time:
-                    scheduled_time = temp_scheduled_time
-                    reminder_message = parts[0].strip()
-                    logger.debug(f"handle_reminder_command: Heuristic (time after 'to'). Message='{reminder_message}', Time='{time_string_candidate_2}'")
-                else:
-                    logger.debug(f"handle_reminder_command: Heuristic with 'to' failed to find time in either part.")
-        else: # No 'to' keyword, assume time is at end, or start.
-            # Try to extract a time from the end of the string
-            time_match_at_end = re.search(rf"\b(?:at|on|in)?\s*({time_phrase_pattern}|{date_phrase_pattern}(?:\s*(?:at|on)\s*{time_phrase_pattern})?)\s*$", text_for_parsing, re.IGNORECASE)
-            if time_match_at_end:
-                time_string_candidate = time_match_at_end.group(1).strip()
-                temp_scheduled_time = parse_time_string_to_datetime(time_string_candidate, current_time_for_parsing)
-                if temp_scheduled_time:
-                    scheduled_time = temp_scheduled_time
-                    # Message is everything before the time string
-                    reminder_message = text_for_parsing[:time_match_at_end.start()].strip()
-                    # Clean up any residual "at/on/in" from the message
-                    reminder_message = re.sub(r"(?:at|on|in)\s*$", "", reminder_message, flags=re.IGNORECASE).strip()
-                    logger.debug(f"handle_reminder_command: Time found at end. Message='{reminder_message}', Time='{time_string_candidate}'")
-                else:
-                    logger.debug(f"handle_reminder_command: Failed to parse time from end candidate '{time_string_candidate}'")
-            
-            if not scheduled_time:
-                # Last resort: Try to find *any* parsable time string within the input
-                # This is less reliable for message extraction.
-                # Iterate through potential time components
-                time_candidates = re.findall(rf"(?:at|on|in)?\s*({time_phrase_pattern}|{date_phrase_pattern}(?:\s*(?:at|on)\s*{time_phrase_pattern})?)", text_for_parsing, re.IGNORECASE)
-                
-                found_time_part = None
-                for tc in time_candidates:
-                    # `tc` might be a tuple if there are capturing groups, we need the first actual string
-                    time_str_to_parse = tc[0] if isinstance(tc, tuple) else tc 
-                    
-                    temp_scheduled_time = parse_time_string_to_datetime(time_str_to_parse, current_time_for_parsing)
-                    if temp_scheduled_time:
-                        scheduled_time = temp_scheduled_time
-                        found_time_part = time_str_to_parse
-                        break # Found a valid time, stop searching
-
-                if scheduled_time and found_time_part:
-                    # Try to remove the found time part from the original string to get the message
-                    # This is imperfect as regex finds might not be exact substrings
-                    message_temp = text_for_parsing.replace(found_time_part, "").replace("at", "").replace("on", "").replace("in", "").strip()
-                    
-                    # If message_temp is empty or just whitespace, or too short, maybe the original text *was* just the time.
-                    if not message_temp or len(message_temp) < 3: # Arbitrary small length check
-                        reminder_message = "a reminder" # Default message
-                    else:
-                        reminder_message = message_temp
-                    logger.debug(f"handle_reminder_command: General time found. Message='{reminder_message}', Time='{found_time_part}'")
-                else:
-                    logger.debug(f"handle_reminder_command: No parsable time found after all attempts.")
-
-    # Final validation and response
-    if scheduled_time and reminder_message:
-        success = await set_new_reminder(
-            message=reminder_message,
-            scheduled_time=scheduled_time,
-            target_channel=target_channel_id,
-            user_id=target_user_id, # This is the user who requested the reminder
-            say_function=say_function
-        )
-        if not success:
-            logger.warning(f"Failed to set reminder due to past time, response handled by set_new_reminder.")
+    if scheduled_time:
+        await set_new_reminder(reminder_message, scheduled_time, target_channel_id, user_id, say_function)
     else:
-        logger.warning(f"handle_reminder_command: Could not parse time or message. Text='{text_for_parsing}'")
-        await say_function(
-            channel=user_id,
-            text=f"Sorry <@{user_id}>, I couldn't understand the time or message for your reminder. "
-                 f"Please try again using formats like:\n"
-                 f"`remind me in 5 minutes to take a break`\n"
-                 f"`remind #general tomorrow at 9 AM to do standup`\n"
-                 f"Or just type `remind help` for more options.",
-            ephemeral=True
-        )
+        await say_function(channel=channel_id, text=f"Sorry <@{user_id}>, I couldn't understand the time '{time_string_found}'. Please try a different format.", ephemeral=True)

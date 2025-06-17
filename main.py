@@ -5,6 +5,7 @@ import asyncio
 import json
 from datetime import datetime, timedelta
 import pytz
+from typing import List, Dict, Any, Optional
 
 # Ensure BOT_TIMEZONE is set before importing things that might use it implicitly,
 # or ensure it's explicitly used with pytz.
@@ -15,15 +16,17 @@ from dotenv import load_dotenv
 
 from slack_bolt.async_app import AsyncApp
 from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
-from slack_sdk.errors import SlackApiError # Import SlackApiError for proper error handling
+from slack_sdk.errors import SlackApiError
+from slack_sdk.web.async_client import AsyncWebClient
 
 # Import our modular services
-from services.tasks import reminders # Ensure this path is correct
+from services.tasks import reminders
 from services import knowledge_base as knowledge_base_service
-from services import oncall as oncall_service # NEW: Import the oncall service
+from services import oncall as oncall_service
+import services.task_list as task_list_service # NEW: Import task_list service
 
 # Configure logging for the application
-logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(levelname)s - %(message)s')
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
 # Load environment variables from .env file
@@ -34,7 +37,7 @@ SLACK_BOT_TOKEN = os.environ.get("SLACK_BOT_TOKEN")
 SLACK_APP_TOKEN = os.environ.get("SLACK_APP_TOKEN")
 SLACK_SIGNING_SECRET = os.environ.get("SLACK_SIGNING_SECRET")
 NETTOOLS_BOT_CHANNEL_ID = os.environ.get("NETTOOLS_BOT_CHANNEL_ID")
-BOT_TIMEZONE_STR = os.environ.get("BOT_TIMEZONE", "UTC") # Get timezone from .env or default to UTC
+BOT_TIMEZONE_STR = os.environ.get("BOT_TIMEZONE", "UTC")
 
 logger.info(f"Loaded NETTOOLS_BOT_CHANNEL_ID from .env: '{NETTOOLS_BOT_CHANNEL_ID}'")
 logger.info(f"Using BOT_TIMEZONE: '{BOT_TIMEZONE_STR}'")
@@ -57,21 +60,33 @@ admin_reload_message_block = {
 }
 
 # --- Initialize Modular Services ---
-async def initialize_all_services():
-    """Initializes all modular services, passing the app.client to those that need it."""
-    # Ensure reminders module receives the client for API calls (e.g., users.info)
-    # The BOT_TIMEZONE_STR is now managed within reminders.py via os.getenv,
-    # so we don't pass it here explicitly anymore, but ensure it's set in the env.
-    reminders.initialize_reminder_system(app.client) 
-    knowledge_base_service.initialize_knowledge_base_system()
-    
-    # FIX: Pass BOT_TIMEZONE_STR to the oncall service initialization
-    if oncall_service.initialize_oncall_service(BOT_TIMEZONE_STR):
-        logger.info("PagerDuty On-Call service initialized successfully.")
-    else:
-        logger.critical("Failed to initialize PagerDuty On-Call service. Bot may not function correctly without it.")
+@app.middleware
+async def initialize_all_services_middleware(body, logger, next):
+    """
+    Middleware to ensure all modular services are initialized for each request.
+    This pattern ensures the `app.client` is available when services need it.
+    """
+    try:
+        # Ensure reminders module receives the client for API calls (e.g., users.info)
+        reminders.initialize_reminder_system(app.client)
+        knowledge_base_service.initialize_knowledge_base_system()
 
-    logger.info("All modular services initialized.")
+        # Pass BOT_TIMEZONE_STR to the oncall service initialization
+        if oncall_service.initialize_oncall_service(BOT_TIMEZONE_STR):
+            logger.debug("PagerDuty On-Call service initialized successfully.")
+        else:
+            logger.critical("Failed to initialize PagerDuty On-Call service. Bot may not function correctly without it.")
+
+        # NEW: Initialize Task List Service
+        task_list_service.initialize_task_service()
+        logger.debug("Task List service initialized successfully.")
+
+        logger.debug("All modular services initialized via middleware.")
+    except Exception as e:
+        logger.error(f"Error during service initialization in middleware: {e}", exc_info=True)
+        # Depending on severity, you might want to stop processing or respond with an error
+
+    await next()
 
 # --- Middleware for Logging ---
 @app.middleware
@@ -83,6 +98,28 @@ async def log_middleware_events(body, logger, next):
     logger.debug(json.dumps(body, indent=2))
     logger.debug("---------------------------------------------")
     await next()
+
+# --- Utility Function for DMing User ---
+async def post_to_user_dm(client: AsyncWebClient, user_id: str, blocks: List[Dict], text: str):
+    """Posts a message to the user's direct message channel."""
+    try:
+        # Open a DM conversation if one doesn't exist
+        im_response = await client.conversations_open(users=[user_id])
+        if im_response["ok"]:
+            dm_channel_id = im_response["channel"]["id"]
+            await client.chat_postMessage(
+                channel=dm_channel_id,
+                blocks=blocks,
+                text=text,
+                unfurl_links=False,
+                unfurl_media=False
+            )
+            logger.info(f"Posted DM to user {user_id} in channel {dm_channel_id}")
+        else:
+            logger.error(f"Failed to open DM with user {user_id}: {im_response.get('error')}")
+    except Exception as e:
+        logger.error(f"Error posting DM to user {user_id}: {e}", exc_info=True)
+
 
 # --- Slack Event Handlers ---
 
@@ -106,7 +143,8 @@ async def handle_app_mention(body, say, logger):
         user_id=user_id,
         channel_id=channel_id,
         say_function=say,
-        is_direct_mention=True
+        is_direct_mention=True,
+        client=app.client # Pass client for DM functionality
     )
 
 
@@ -165,10 +203,11 @@ async def general_message_handler(message, say, logger):
         user_id=user_id,
         channel_id=channel_id,
         say_function=say,
-        is_direct_mention=is_direct_mention
+        is_direct_mention=is_direct_mention,
+        client=app.client # Pass client for DM functionality
     )
 
-async def general_message_handler_logic(text_raw: str, user_id: str, channel_id: str, say_function, is_direct_mention: bool = False):
+async def general_message_handler_logic(text_raw: str, user_id: str, channel_id: str, say_function, is_direct_mention: bool = False, client: AsyncWebClient = None):
     """
     Contains the core logic for processing message commands,
     shared by `app_mention` and `message` event handlers.
@@ -178,8 +217,9 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
     logger.info(f"Processing command: '{text_raw}' from <@{user_id}> in {channel_id}")
     logger.debug(f"Cleaned Text for processing: '{text_raw}'")
 
-    # --- ON-CALL COMMANDS (NEW FEATURE) ---
-    if re.match(r"^(oncall|who is oncall|oncall today|oncall 1 week)$", cleaned_text_lower):
+    # --- ON-CALL COMMANDS ---
+    # This now uses the button-based selection for clarity.
+    if re.match(r"^(oncall|who is oncall|oncall today|oncall 1 week|oncall next 7 days)$", cleaned_text_lower):
         logger.info("Detected 'oncall' command. Presenting on-call options.")
         blocks = [
             {
@@ -217,15 +257,23 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
             ])
         return
 
+    # --- NEW: TASK LIST COMMANDS ---
+    if re.match(r"^(todo|to-do|tasks|task)$", cleaned_text_lower):
+        logger.info(f"Received 'todo' command from user {user_id}. Presenting To-Do menu in DM.")
+        if client: # Ensure client is available for DM
+            await present_todo_menu(client, user_id)
+        else:
+            await say_function(channel=channel_id, text="Error: Could not access client for DM. Please try `help`.")
+        return
+
     # --- REMINDER COMMANDS ---
-    # This now directly calls the reminders module's command handler
     if cleaned_text_lower.startswith("remind") or cleaned_text_lower.startswith("reminder") or cleaned_text_lower.startswith("reminders"):
         logger.info("Detected 'remind' command. Dispatching to reminder handler.")
         try:
             await reminders.handle_reminder_command(
                 text_after_mention=text_raw, # Pass the raw text as `handle_reminder_command` now expects it
                 user_id=user_id,
-                channel_id=channel_id, 
+                channel_id=channel_id,
                 say_function=say_function
             )
         except Exception as e:
@@ -256,7 +304,7 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
             }
             blocks = [general_text_block]
 
-            # --- Tasks Section ---
+            # --- Tasks Section (Reminders + To-Do) ---
             blocks.append({
                 "type": "section",
                 "text": {
@@ -264,11 +312,11 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                     "text": "*🚀 Tasks:*\n"
                             "• `remind me to <message> at <time>`: Set a personal reminder.\n"
                             "• `remind #<channel> to <message> at <time>`: Set a channel reminder.\n"
-                            "• `remind help`: Get more details on reminder commands."
-                    # You can add more task-related commands here
+                            "• `remind help`: Get more details on reminder commands.\n"
+                            "• `todo` or `tasks`: Manage your personal To-Do list." # NEW: To-Do help
                 }
             })
-            # Add a button for general reminder help as you had
+            # Add buttons for general reminder help AND To-Do
             blocks.append({
                 "type": "actions",
                 "elements": [
@@ -278,6 +326,16 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                         "value": "remind_help_command",
                         "action_id": "general_remind_help_button",
                         "style": "primary"
+                    },
+                    {
+                        "type": "button",
+                        "text": {
+                            "type": "plain_text",
+                            "text": "Manage To-Do List 📋", # NEW: To-Do Button
+                            "emoji": True
+                        },
+                        "style": "primary",
+                        "action_id": "open_todo_menu"
                     }
                 ]
             })
@@ -348,7 +406,6 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                 ]
             })
             blocks.append({"type": "divider"})
-
 
             # --- Admin message block (Optional, can be conditionally shown) ---
             blocks.append(admin_reload_message_block)
@@ -472,7 +529,7 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
             logger.info(f"Unhandled message from <@{user_id}> in {channel_id}: '{text_raw}'")
             if is_direct_mention or channel_id == NETTOOLS_BOT_CHANNEL_ID:
                 response_blocks = [
-                    {"type": "section", "text": {"type": "mrkdwn", "text": f"Sorry <@{user_id}>, I didn't understand that. You can try `help` to see what I can do or ask for a specific service like `log alerts alerts`."}},
+                    {"type": "section", "text": {"type": "mrkdwn", "text": f"Sorry <@{user_id}>, I didn't understand that. You can try `help` to see what I can do."}},
                     {"type": "divider"}
                 ]
                 try:
@@ -482,16 +539,15 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
 
 # --- Action Handlers (for interactive components like buttons) ---
 
-# NEW: On-call button click handlers
-# Add the new action IDs from the help message here
+# On-call button click handlers
 @app.action("oncall_today_button")
 @app.action("oncall_today_button_from_help") # Handler for the button from the help message
 async def handle_oncall_today_button_click(ack, body, respond, client, logger):
-    await ack()  # <--- THIS IS THE CRUCIAL LINE FOR ALL BOLT LISTENERS
+    await ack() # <--- THIS IS THE CRUCIAL LINE FOR ALL BOLT LISTENERS
 
     user_id = body["user"]["id"]
     channel_id = body["channel"]["id"]
-    
+
     logger.info(f"User <@{user_id}> clicked 'Today's On-Call' button.")
 
     try:
@@ -508,10 +564,8 @@ async def handle_oncall_today_button_click(ack, body, respond, client, logger):
         logger.error(f"Failed to handle 'Today's On-Call' button click for user {user_id}: {e}", exc_info=True)
         await respond(f"Oops! I couldn't fetch today's on-call information right now. Error: {e}")
 
-# Add the new action IDs from the help message here
 @app.action("oncall_1week_button")
 @app.action("oncall_1week_button_from_help") # Handler for the button from the help message
-@app.action("oncall_1week_button")
 async def handle_oncall_1week_button_click(ack, body, respond, client, logger):
     await ack() # <--- THIS IS THE CRUCIAL LINE FOR ALL BOLT LISTENERS
 
@@ -634,7 +688,7 @@ async def handle_general_remind_help_button_click(ack, body, say, logger):
 
 # --- DEDICATED HANDLER FOR QUICK REMINDER BUTTONS (e.g., 5 sec, 5 min, 1 hour) ---
 # This handler is specific to the quick reminder buttons. It opens an ephemeral message for text input.
-@app.action(re.compile(r"^quick_reminder_(\d+)_(\w+)$")) 
+@app.action(re.compile(r"^quick_reminder_(\d+)_(\w+)$"))
 async def handle_quick_reminder_button_click(ack, body, say, logger):
     await ack()
     user_id = body["user"]["id"]
@@ -649,7 +703,6 @@ async def handle_quick_reminder_button_click(ack, body, say, logger):
         time_value = int(match.group(1))
         unit_raw = match.group(2)
 
-        # Map raw unit string to standard timedelta arguments
         if unit_raw in ["sec", "secs"]:
             time_unit_str = "seconds"
         elif unit_raw in ["min", "mins"]:
@@ -658,172 +711,516 @@ async def handle_quick_reminder_button_click(ack, body, say, logger):
             time_unit_str = "hours"
         elif unit_raw in ["day", "days"]:
             time_unit_str = "days"
-        elif unit_raw == "9am": # Special case for tomorrow_9am
+        elif unit_raw == "9am":
             time_unit_str = "tomorrow_9am"
-            time_value = 0 # Not a simple delta, handled specially
+            time_value = 0
         else:
             logger.error(f"Unrecognized unit_raw '{unit_raw}' from action_id: {action_id}")
             await say(channel=channel_id, text=f"Sorry, I couldn't understand the time unit for '{unit_raw}'. Please try again.")
             return
     else:
         logger.error(f"Action ID '{action_id}' did not match expected quick_reminder_NUM_UNIT pattern.")
-        await say(channel=channel_id, text=f"Sorry, there was an unexpected issue with that quick reminder button. Please try again.")
+        await say(channel=channel_id, text=f"Sorry, there was an unexpected issue with that quick reminder button.")
         return
 
-    # Calculate scheduled_time based on selected quick reminder
-    # Use reminders.BOT_TIMEZONE for consistency with reminders.py parsing logic
-    current_time_in_bot_tz = datetime.now(reminders.BOT_TIMEZONE) 
-    scheduled_time = None
-
-    if time_unit_str == "seconds":
-        scheduled_time = current_time_in_bot_tz + timedelta(seconds=time_value)
-    elif time_unit_str == "minutes":
-        scheduled_time = current_time_in_bot_tz + timedelta(minutes=time_value)
-    elif time_unit_str == "hours":
-        scheduled_time = current_time_in_bot_tz + timedelta(hours=time_value)
-    elif time_unit_str == "days":
-        scheduled_time = current_time_in_bot_tz + timedelta(days=time_value)
-    elif time_unit_str == "tomorrow_9am":
-        tomorrow = current_time_in_bot_tz + timedelta(days=1)
-        scheduled_time = tomorrow.replace(hour=9, minute=0, second=0, microsecond=0)
-    
-    if scheduled_time is None:
-        logger.error(f"Failed to calculate scheduled time for action_id: {action_id}")
-        await say(channel=channel_id, text=f"Sorry, I had trouble calculating the time for that quick reminder. Please try again.")
-        return
-
-    payload_for_submit = {
-        "time": scheduled_time.timestamp(),
-        "channel": channel_id, # Target channel for the reminder
-        "user": user_id      # The user who set the reminder
+    # Prepare context data to be passed to the modal submission
+    # We'll encode it as a JSON string to fit into a plain_text_input element
+    context_data = {
+        "time_value": time_value,
+        "time_unit_str": time_unit_str,
+        "target_channel_id": channel_id # Store the original channel where the button was clicked
     }
-    encoded_payload = json.dumps(payload_for_submit)
+    context_data_json = json.dumps(context_data) # Convert dict to JSON string
+
+    modal_view = {
+        "type": "modal",
+        "callback_id": "submit_quick_reminder_modal",
+        "title": {"type": "plain_text", "text": "Set Quick Reminder"},
+        "submit": {"type": "plain_text", "text": "Set Reminder"},
+        "blocks": [
+            {
+                "type": "input",
+                "block_id": "reminder_text_block",
+                "label": {"type": "plain_text", "text": "What should I remind you about?"},
+                "element": {
+                    "type": "plain_text_input",
+                    "action_id": "reminder_text_input",
+                    "multiline": True,
+                    "placeholder": {"type": "plain_text", "text": "e.g., Call team for project update"}
+                }
+            },
+            {
+                # THIS IS THE CHANGE: Use a hidden input block instead of a context block
+                "type": "input",
+                "block_id": "hidden_context_input_block", # New block ID
+                "element": {
+                    "type": "plain_text_input",
+                    "action_id": "context_data_input", # New action ID
+                    "initial_value": context_data_json, # Pass the JSON string here
+                    "placeholder": {"type": "plain_text", "text": "Hidden context"},
+                    "dispatch_action_config": {
+                        "trigger_actions_on": [] # Do not dispatch on input change
+                    }
+                },
+                "label": {"type": "plain_text", "text": " "}, # Label can be empty or a single space to make it visually hidden
+                "hint": {"type": "plain_text", "text": " "}, # Hint can also be empty
+                "optional": True # Make it optional so user doesn't see error if they accidentally interact
+            },
+            {
+                "type": "context",
+                "elements": [
+                    {
+                        "type": "mrkdwn",
+                        # Display the readable time information to the user in a *visible* context block
+                        "text": f"This reminder will be set for *{time_value} {time_unit_str.replace('_', ' ')}* from now."
+                    }
+                ]
+            }
+        ]
+    }
 
     try:
-        await app.client.chat_postEphemeral(
-            channel=channel_id,
-            user=user_id,
-            text=f"What should I remind you about {('in ' + str(time_value) + ' ' + time_unit_str.replace('s', '') + ('s' if time_value > 1 else '')) if time_unit_str != 'tomorrow_9am' else 'tomorrow at 9 AM'}?",
-            blocks=[
+        await app.client.views_open(
+            trigger_id=body["trigger_id"],
+            view=modal_view
+        )
+        logger.info(f"Opened quick reminder modal for user {user_id}.")
+    except SlackApiError as e:
+        logger.error(f"Error opening quick reminder modal: {e}", exc_info=True)
+        await say(channel=channel_id, text=f"Sorry, I couldn't open the reminder form right now. Error: {e.response['error']}")
+
+
+@app.view("submit_quick_reminder_modal")
+async def handle_submit_quick_reminder_modal(ack, view, body, say, logger):
+    await ack() # Acknowledge the view submission immediately
+
+    user_id = body["user"]["id"]
+
+    reminder_text = view["state"]["values"]["reminder_text_block"]["reminder_text_input"]["value"]
+
+    # Extract hidden context from the view submission
+    context_value_input = None
+    # Iterate through all blocks in the view state
+    for block_id, block_data in view["state"]["values"].items():
+        if block_id == "hidden_context_block":
+            for action_id, action_data in block_data.items():
+                if 'value' in action_data: # Look for the 'value' within the action data
+                    context_value_input = action_data['value']
+                    break
+        if context_value_input:
+            break
+
+    if not context_value_input:
+        logger.error("Could not find hidden context block value in modal submission.")
+        await say(channel=user_id, text="❌ Failed to set your reminder. Missing context information.", ephemeral=True)
+        return
+
+    # Parse context string
+    context_dict = dict(item.split("=") for item in context_value_input.split(","))
+    time_value = int(context_dict.get("time_value", 0))
+    time_unit_str = context_dict.get("time_unit_str", "")
+    target_channel_id = context_dict.get("target_channel_id", user_id) # Default to user DM if channel not found
+
+    logger.info(f"Submitting quick reminder from modal: '{reminder_text}' for {time_value} {time_unit_str}")
+
+    # Construct the full reminder command string
+    command_prefix = f"remind {'#' + target_channel_id if target_channel_id != user_id else 'me'}"
+
+    # Calculate target time for the reminder
+    target_time_dt = datetime.now(pytz.timezone(BOT_TIMEZONE_STR)) # Make it timezone-aware
+
+    if time_unit_str == "seconds":
+        target_time_dt += timedelta(seconds=time_value)
+    elif time_unit_str == "minutes":
+        target_time_dt += timedelta(minutes=time_value)
+    elif time_unit_str == "hours":
+        target_time_dt += timedelta(hours=time_value)
+    elif time_unit_str == "days":
+        target_time_dt += timedelta(days=time_value)
+    elif time_unit_str == "tomorrow_9am":
+        tomorrow = target_time_dt.date() + timedelta(days=1)
+        target_time_dt = target_time_dt.replace(year=tomorrow.year, month=tomorrow.month, day=tomorrow.day, hour=9, minute=0, second=0, microsecond=0)
+        # If tomorrow 9am is already past (e.g. if current time is past 9am tomorrow due to TZ issues), push to next day
+        if target_time_dt <= datetime.now(pytz.timezone(BOT_TIMEZONE_STR)):
+            target_time_dt += timedelta(days=1)
+
+    # Format target time as a Slack-compatible string
+    # E.g., <!date^1678886400^{date} at {time}|February 16th, 2023 at 9:00 AM PST>
+    # Using 'seconds' epoch for Slack API
+    timestamp_epoch = int(target_time_dt.timestamp())
+    slack_time_format = f"<!date^{timestamp_epoch}^" \
+                        f"{{date_short}} at {{time}}|{target_time_dt.strftime('%b %d, %Y at %I:%M %p %Z')}>"
+
+
+    full_reminder_command = f"{command_prefix} to {reminder_text} at {slack_time_format}"
+
+    logger.info(f"Simulating reminder command: {full_reminder_command}")
+
+    try:
+        # Now, call the actual reminder handler with the constructed command
+        await reminders.handle_reminder_command(
+            text_after_mention=full_reminder_command,
+            user_id=user_id,
+            channel_id=target_channel_id, # Use target_channel_id for where the reminder should appear
+            say_function=say # say_function might need to be adjusted to respond to target_channel_id directly
+        )
+        # Also send an ephemeral confirmation to the user who set the reminder
+        await say(channel=target_channel_id, text=f"✅ Your reminder has been set: \"{reminder_text}\" for {slack_time_format}", ephemeral=True, user=user_id)
+
+    except Exception as e:
+        logger.error(f"Error setting quick reminder from modal: {e}", exc_info=True)
+        await say(channel=user_id, text=f"❌ Failed to set your reminder. Error: {e}")
+
+# --- NEW: TASK LIST HANDLERS ---
+
+# Helper function to present the main To-Do menu
+async def present_todo_menu(client: AsyncWebClient, user_id: str):
+    """Presents the main To-Do List menu to the user in DM."""
+    blocks = [
+        {
+            "type": "header",
+            "text": {
+                "type": "plain_text",
+                "text": ":clipboard: Your Personal To-Do List"
+            }
+        },
+        {
+            "type": "section",
+            "text": {
+                "type": "mrkdwn",
+                "text": "What would you like to do with your tasks?"
+            }
+        },
+        {
+            "type": "actions",
+            "elements": [
                 {
+                    "type": "button",
+                    "text": {
+                        "type": "plain_text",
+                        "text": "✍️ Add New Task",
+                        "emoji": True
+                    },
+                    "style": "primary",
+                    "action_id": "open_add_task_modal"
+                },
+                {
+                    "type": "button",
+                    "text": {
+                        "type": "plain_text",
+                        "text": "👀 View All Tasks",
+                        "emoji": True
+                    },
+                    "action_id": "view_all_tasks"
+                },
+                {
+                    "type": "button",
+                    "text": {
+                        "type": "plain_text",
+                        "text": "✅ Mark Task Complete",
+                        "emoji": True
+                    },
+                    "action_id": "open_mark_complete_modal"
+                },
+                 {
+                    "type": "button",
+                    "text": {
+                        "type": "plain_text",
+                        "text": "🗑️ Delete Task",
+                        "emoji": True
+                    },
+                    "action_id": "open_delete_task_modal"
+                }
+            ]
+        }
+    ]
+    await post_to_user_dm(client, user_id, blocks, "Your To-Do List Menu")
+
+
+# Handler for /todo command (Slash Command)
+@app.command("/todo")
+async def handle_todo_slash_command(ack, body, client):
+    await ack()
+    user_id = body.get("user_id")
+    await present_todo_menu(client, user_id)
+
+# Handler for 'todo' message (regular message)
+@app.message("todo|to-do|tasks|task") # Listen for multiple keywords
+async def handle_todo_message(ack, say, client, message):
+    await ack()
+    user_id = message["user"]
+    # Optionally, delete the triggering message to keep the channel clean if it's not a DM
+    if message.get("channel_type") != 'im':
+        try:
+            await client.chat_delete(channel=message["channel"], ts=message["ts"])
+        except SlackApiError as e:
+            logger.warning(f"Could not delete message for todo command: {e.response['error']}")
+    await present_todo_menu(client, user_id)
+
+# Handler for 'Manage To-Do List' button from help menu
+@app.action("open_todo_menu")
+async def handle_open_todo_menu(ack, body, client):
+    await ack()
+    user_id = body["user"]["id"]
+    await present_todo_menu(client, user_id)
+
+
+# --- NEW: ADD TASK MODAL & HANDLER ---
+@app.action("open_add_task_modal")
+async def open_add_task_modal(ack, body, client):
+    await ack()
+    await client.views_open(
+        trigger_id=body["trigger_id"],
+        view={
+            "type": "modal",
+            "callback_id": "submit_add_task_modal",
+            "title": {"type": "plain_text", "text": "Add a New To-Do Task"},
+            "blocks": [
+                {
+                    "type": "input",
+                    "block_id": "task_input_block",
+                    "label": {"type": "plain_text", "text": "Task Description"},
+                    "element": {
+                        "type": "plain_text_input",
+                        "action_id": "task_description_input",
+                        "multiline": True,
+                        "placeholder": {"type": "plain_text", "text": "e.g., Follow up on project X, Prepare Q3 report"}
+                    }
+                }
+            ],
+            "submit": {"type": "plain_text", "text": "Add Task"}
+        }
+    )
+
+@app.view("submit_add_task_modal")
+async def submit_add_task_modal(ack, view, client, body):
+    await ack()
+    user_id = body["user"]["id"]
+    task_description = view["state"]["values"]["task_input_block"]["task_description_input"]["value"]
+
+    if not task_description.strip():
+        await post_to_user_dm(client, user_id,
+            blocks=[{"type": "section", "text": {"type": "mrkdwn", "text": "❌ Task description cannot be empty. Please try again."}}],
+            text="Task description empty"
+        )
+        return
+
+    task_list_service.add_task(user_id, task_description)
+
+    await post_to_user_dm(client, user_id,
+        blocks=[{"type": "section", "text": {"type": "mrkdwn", "text": f"✅ Task added: *'{task_description}'*"}}],
+        text="Task added successfully"
+    )
+    # Optionally, after adding, show the updated list
+    await view_all_tasks_in_dm(client, user_id)
+
+
+# --- NEW: VIEW ALL TASKS HANDLER ---
+@app.action("view_all_tasks")
+async def handle_view_all_tasks(ack, body, client):
+    await ack()
+    user_id = body["user"]["id"]
+    await view_all_tasks_in_dm(client, user_id)
+
+async def view_all_tasks_in_dm(client: AsyncWebClient, user_id: str):
+    """Helper to generate and send all tasks to user's DM."""
+    open_tasks = task_list_service.get_tasks(user_id, completed=False)
+    completed_tasks = task_list_service.get_tasks(user_id, completed=True)
+
+    blocks = []
+    if not open_tasks and not completed_tasks:
+        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "🥳 You have no tasks yet! Use `✍️ Add New Task` to get started."}})
+    else:
+        blocks.append({"type": "header", "text": {"type": "plain_text", "text": "Your To-Do List"}})
+
+        if open_tasks:
+            blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "*📝 Open Tasks:*"}})
+            for i, task in enumerate(open_tasks):
+                blocks.append({
                     "type": "section",
                     "text": {
                         "type": "mrkdwn",
-                        "text": f"What should I remind you about *{('in ' + str(time_value) + ' ' + time_unit_str.replace('s', '') + ('s' if time_value > 1 else '')) if time_unit_str != 'tomorrow_9am' else 'tomorrow at 9 AM'}*?"
+                        "text": f"• {task['description']} (ID: `{task['id'][:8]}`)" # Show first 8 chars of ID
                     }
-                },
+                })
+        else:
+            blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "🎉 No open tasks! You're all caught up."}})
+
+        if completed_tasks:
+            blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "\n*✅ Completed Tasks:*"}})
+            for i, task in enumerate(completed_tasks):
+                blocks.append({
+                    "type": "section",
+                    "text": {
+                        "type": "mrkdwn",
+                        "text": f"• ~{task['description']}~ (ID: `{task['id'][:8]}`)"
+                    }
+                })
+
+    # Add back to main menu button for convenience
+    blocks.append({"type": "actions", "elements": [{
+        "type": "button",
+        "text": {"type": "plain_text", "text": "⬅️ Back to To-Do Menu", "emoji": True},
+        "action_id": "open_todo_menu"
+    }]})
+
+    await post_to_user_dm(client, user_id, blocks, "Your To-Do List")
+
+
+# --- NEW: MARK COMPLETE MODAL & HANDLER ---
+@app.action("open_mark_complete_modal")
+async def open_mark_complete_modal(ack, body, client):
+    await ack()
+    user_id = body["user"]["id"]
+    open_tasks = task_list_service.get_tasks(user_id, completed=False)
+
+    if not open_tasks:
+        await post_to_user_dm(client, user_id,
+            blocks=[{"type": "section", "text": {"type": "mrkdwn", "text": "✅ You have no open tasks to mark complete!"}}],
+            text="No open tasks to complete."
+        )
+        return
+
+    options = []
+    for task in open_tasks:
+        options.append({
+            "text": {"type": "plain_text", "text": task["description"]},
+            "value": task["id"]
+        })
+
+    await client.views_open(
+        trigger_id=body["trigger_id"],
+        view={
+            "type": "modal",
+            "callback_id": "submit_mark_complete_modal",
+            "title": {"type": "plain_text", "text": "Mark Task(s) Complete"},
+            "blocks": [
                 {
                     "type": "input",
-                    "block_id": "reminder_text_input_block",
+                    "block_id": "task_select_block_complete",
+                    "label": {"type": "plain_text", "text": "Select task to mark complete"},
                     "element": {
-                        "type": "plain_text_input",
-                        "action_id": "reminder_text_input_action",
-                        "placeholder": {"type": "plain_text", "text": "e.g., call client X, review PR, take a break"}
-                    },
-                    "label": {"type": "plain_text", "text": "Reminder Message:"}
-                },
-                {
-                    "type": "actions",
-                    "elements": [
-                        {
-                            "type": "button",
-                            "text": {"type": "plain_text", "text": "Set Reminder", "emoji": True},
-                            "style": "primary",
-                            "action_id": "submit_quick_reminder_message",
-                            "value": encoded_payload
-                        }
-                    ]
+                        "type": "static_select", # Can use multi_static_select for multiple if needed
+                        "placeholder": {"type": "plain_text", "text": "Choose a task"},
+                        "options": options,
+                        "action_id": "selected_task_complete_input"
+                    }
                 }
-            ]
-        )
-        logger.info(f"Ephemeral prompt sent to {user_id} for quick reminder message input.")
+            ],
+            "submit": {"type": "plain_text", "text": "Mark Complete"}
+        }
+    )
 
-    except Exception as e:
-        logger.error(f"Error sending ephemeral prompt for quick reminder: {e}", exc_info=True)
-        await say(channel=channel_id, text=f"Oops, something went wrong trying to open the reminder prompt. Error: {e}")
-
-
-@app.action("submit_quick_reminder_message")
-async def handle_submit_quick_reminder_message(ack, body, say, logger):
+@app.view("submit_mark_complete_modal")
+async def submit_mark_complete_modal(ack, view, client, body):
     await ack()
-
     user_id = body["user"]["id"]
-    current_context_channel_id = body["channel"]["id"]
 
-    try:
-        reminder_message = body["state"]["values"]["reminder_text_input_block"]["reminder_text_input_action"]["value"]
-        decoded_payload = json.loads(body["actions"][0]["value"])
+    # For a static_select, value is directly accessible
+    selected_option = view["state"]["values"]["task_select_block_complete"]["selected_task_complete_input"]["selected_option"]
+    selected_task_id = selected_option["value"]
+    selected_task_desc = selected_option["text"]["text"]
 
-        scheduled_time_timestamp = decoded_payload["time"]
-        target_channel_for_reminder = decoded_payload["channel"]
-        target_user_for_reminder = decoded_payload["user"]
+    success = task_list_service.mark_task_complete(user_id, selected_task_id)
 
-        # Convert to a timezone-aware datetime in BOT_TIMEZONE for reminders.set_new_reminder
-        # We need to explicitly localize to BOT_TIMEZONE as it's passed as a naive timestamp.
-        # `reminders.py`'s `set_new_reminder` expects a timezone-aware datetime.
-        scheduled_time_bot_tz = datetime.fromtimestamp(scheduled_time_timestamp, tz=pytz.utc).astimezone(reminders.BOT_TIMEZONE)
-
-        logger.info(f"Submitting quick reminder from button for <@{user_id}>: '{reminder_message}' at {scheduled_time_bot_tz} in {target_channel_for_reminder}")
-
-        # The `set_new_reminder` function in reminders.py now requires `say_function`
-        # so it can send ephemeral error messages.
-        await reminders.set_new_reminder(
-            message=reminder_message,
-            scheduled_time=scheduled_time_bot_tz,
-            target_channel=target_channel_for_reminder,
-            user_id=target_user_for_reminder, # This is the user who set the reminder
-            say_function=say # Pass the say_function
+    if success:
+        await post_to_user_dm(client, user_id,
+            blocks=[{"type": "section", "text": {"type": "mrkdwn", "text": f"✅ Task marked complete: *'{selected_task_desc}'*"}}],
+            text="Task marked complete"
         )
+    else:
+        await post_to_user_dm(client, user_id,
+            blocks=[{"type": "section", "text": {"type": "mrkdwn", "text": "❌ Failed to mark task complete (already complete or not found)."}}],
+            text="Failed to mark task complete"
+        )
+    await view_all_tasks_in_dm(client, user_id) # Show updated list
 
-        # Delete the ephemeral message after submission
-        try:
-            if "message" in body and "ts" in body["message"]:
-                await app.client.chat_deleteEphemeral(
-                    channel=current_context_channel_id,
-                    user=user_id,
-                    message_ts=body["message"]["ts"]
-                )
-                logger.info(f"Deleted ephemeral message for user {user_id} in channel {current_context_channel_id}")
-        except SlackApiError as e:
-            logger.warning(f"Could not delete ephemeral message for user {user_id}: {e}")
-        except Exception as e:
-            logger.warning(f"Unexpected error when trying to delete ephemeral message: {e}")
+# --- NEW: DELETE TASK MODAL & HANDLER ---
+@app.action("open_delete_task_modal")
+async def open_delete_task_modal(ack, body, client):
+    await ack()
+    user_id = body["user"]["id"]
+    all_tasks = task_list_service.get_tasks(user_id, completed=None) # Get all tasks for deletion
+
+    if not all_tasks:
+        await post_to_user_dm(client, user_id,
+            blocks=[{"type": "section", "text": {"type": "mrkdwn", "text": "🗑️ You have no tasks to delete!"}}],
+            text="No tasks to delete."
+        )
+        return
+
+    options = []
+    for task in all_tasks:
+        status = "(Completed)" if task["completed"] else "(Open)"
+        options.append({
+            "text": {"type": "plain_text", "text": f"{task['description']} {status}"},
+            "value": task["id"]
+        })
+
+    await client.views_open(
+        trigger_id=body["trigger_id"],
+        view={
+            "type": "modal",
+            "callback_id": "submit_delete_task_modal",
+            "title": {"type": "plain_text", "text": "Delete Task"},
+            "blocks": [
+                {
+                    "type": "input",
+                    "block_id": "task_select_block_delete",
+                    "label": {"type": "plain_text", "text": "Select task to delete"},
+                    "element": {
+                        "type": "static_select",
+                        "placeholder": {"type": "plain_text", "text": "Choose a task"},
+                        "options": options,
+                        "action_id": "selected_task_delete_input"
+                    }
+                }
+            ],
+            "submit": {"type": "plain_text", "text": "Delete Task"}
+        }
+    )
+
+@app.view("submit_delete_task_modal")
+async def submit_delete_task_modal(ack, view, client, body):
+    await ack()
+    user_id = body["user"]["id"]
+    selected_option = view["state"]["values"]["task_select_block_delete"]["selected_task_delete_input"]["selected_option"]
+    selected_task_id = selected_option["value"]
+    selected_task_desc = selected_option["text"]["text"]
 
 
-        # Send a new ephemeral confirmation message
-        # The actual confirmation is now handled by set_new_reminder,
-        # but if we removed the ephemeral message, we might want a quick visual.
-        # This part can be adjusted based on desired user experience.
-        # Since `set_new_reminder` already sends a confirmation,
-        # this might be redundant. Let's keep it minimal if `set_new_reminder` confirms.
-        # I'll remove this redundant confirmation for now, relying on set_new_reminder.
-        pass 
+    success = task_list_service.delete_task(user_id, selected_task_id)
 
-    except Exception as e:
-        logger.error(f"Error handling quick reminder message submission for user {user_id}: {e}", exc_info=True)
-        await say(channel=current_context_channel_id, text=f"Oops, something went wrong processing your reminder. Error: {e}")
+    if success:
+        await post_to_user_dm(client, user_id,
+            blocks=[{"type": "section", "text": {"type": "mrkdwn", "text": f"🗑️ Task deleted: *'{selected_task_desc}'*"}}],
+            text="Task deleted successfully"
+        )
+    else:
+        await post_to_user_dm(client, user_id,
+            blocks=[{"type": "section", "text": {"type": "mrkdwn", "text": "❌ Failed to delete task (not found)."}}],
+            text="Failed to delete task"
+        )
+    await view_all_tasks_in_dm(client, user_id) # Show updated list
 
-
-# --- Main entry point ---
-async def main():
+# --- Start the App ---
+async def async_main():
     """
-    Main asynchronous function to initialize services and start the bot.
+    Main asynchronous function to start the Slack Bolt app.
     """
-    # 1. Initialize all services within this main async context
-    await initialize_all_services()
-    logger.info("All modular services initialized and ready.")
+    app_token = os.environ.get("SLACK_APP_TOKEN")
+    if not app_token:
+        logger.error("SLACK_APP_TOKEN environment variable not set.")
+        raise ValueError("SLACK_APP_TOKEN must be set.")
 
-    # 2. Start your app in Socket Mode
-    logger.info("Starting Nettools Bot in Socket Mode...")
-    handler = AsyncSocketModeHandler(app, SLACK_APP_TOKEN)
-    # The start_async() method itself will run and manage the event loop
-    await handler.start_async()
+    logger.info("Starting AsyncSocketModeHandler...")
+    handler = AsyncSocketModeHandler(app, app_token)
+    await handler.start_async() # Use start_async() for async context
 
 if __name__ == "__main__":
-    # Run the main asynchronous function
     try:
-        asyncio.run(main())
+        asyncio.run(async_main())
     except KeyboardInterrupt:
-        logger.info("Bot stopped by user (KeyboardInterrupt).")
+        logger.info("Bot stopped manually by KeyboardInterrupt.")
     except Exception as e:
-        logger.error(f"An unhandled error occurred: {e}", exc_info=True)
+        logger.critical(f"Unhandled exception in main execution: {e}", exc_info=True)
