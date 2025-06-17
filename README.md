@@ -31,6 +31,9 @@ Follow these steps to get the NetTools Helper Bot up and running in your Slack w
 
 * Python 3.8+
 * `pip` (Python package installer)
+* `python3 -m venv .`
+* `source bin/activate`
+* `pip install slack_bolt google-generativeai google-cloud-aiplatform requests beautifulsoup4 aiohttp pytz fuzzywuzzy dotenv
 * A Slack App:
     * Bot Token Scopes configured (e.g., `app_mentions:read`, `channels:history`, `chat:write`, `commands`).
     * An App-Level Token enabled for Socket Mode.
