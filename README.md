@@ -59,9 +59,7 @@ source venv/bin/activate # On Windows: .\venv\Scripts\activate
 Ensure you have a `requirements.txt` file. If not, create one with the following content and then install:
 
 ```
-slack_bolt
-python-dotenv
-fuzzywuzzy
+pip install slack_bolt google-generativeai google-cloud-aiplatform requests beautifulsoup4 aiohttp pytz fuzzywuzzy dotenv
 python-Levenshtein # Optional, but recommended for faster fuzzywuzzy
 ```
 
