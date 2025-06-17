@@ -486,23 +486,53 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
 # Add the new action IDs from the help message here
 @app.action("oncall_today_button")
 @app.action("oncall_today_button_from_help") # Handler for the button from the help message
-async def handle_oncall_today_button_click(ack, body, respond, logger):
-    await ack()
+async def handle_oncall_today_button_click(ack, body, respond, client, logger):
+    await ack()  # <--- THIS IS THE CRUCIAL LINE FOR ALL BOLT LISTENERS
+
     user_id = body["user"]["id"]
+    channel_id = body["channel"]["id"]
+    
     logger.info(f"User <@{user_id}> clicked 'Today's On-Call' button.")
-    blocks, fallback_text = oncall_service.get_oncall_today_slack_blocks(user_id)
-    await respond(blocks=blocks, text=fallback_text)
+
+    try:
+        blocks, fallback_text = await oncall_service.get_oncall_today_slack_blocks(user_id)
+
+        await client.chat_postMessage(
+            channel=channel_id,
+            blocks=blocks,
+            text=fallback_text
+        )
+        logger.info(f"Posted today's on-call schedule to channel {channel_id}.")
+
+    except Exception as e:
+        logger.error(f"Failed to handle 'Today's On-Call' button click for user {user_id}: {e}", exc_info=True)
+        await respond(f"Oops! I couldn't fetch today's on-call information right now. Error: {e}")
 
 # Add the new action IDs from the help message here
 @app.action("oncall_1week_button")
 @app.action("oncall_1week_button_from_help") # Handler for the button from the help message
-async def handle_oncall_1week_button_click(ack, body, respond, logger):
-    await ack()
-    user_id = body["user"]["id"]
-    logger.info(f"User <@{user_id}> clicked 'Next 7 Days' button.")
-    blocks, fallback_text = oncall_service.get_oncall_1week_slack_blocks(user_id)
-    await respond(blocks=blocks, text=fallback_text)
+@app.action("oncall_1week_button")
+async def handle_oncall_1week_button_click(ack, body, respond, client, logger):
+    await ack() # <--- THIS IS THE CRUCIAL LINE FOR ALL BOLT LISTENERS
 
+    user_id = body["user"]["id"]
+    channel_id = body["channel"]["id"]
+
+    logger.info(f"User <@{user_id}> clicked 'Next 7 Days On-Call' button.")
+
+    try:
+        blocks, fallback_text = await oncall_service.get_oncall_1week_slack_blocks(user_id)
+
+        await client.chat_postMessage(
+            channel=channel_id,
+            blocks=blocks,
+            text=fallback_text
+        )
+        logger.info(f"Posted next 7 days on-call schedule to channel {channel_id}.")
+
+    except Exception as e:
+        logger.error(f"Failed to handle 'Next 7 Days On-Call' button click for user {user_id}: {e}", exc_info=True)
+        await respond(f"Oops! I couldn't fetch the 1-week on-call information right now. Error: {e}")
 
 @app.action(re.compile(r"^([a-zA-Z0-9_-]+)_topic_query_button_.*"))
 async def handle_kb_button_click(ack, body, say, logger):
