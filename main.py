@@ -1,24 +1,29 @@
 import os
 import re
 import logging
-import asyncio # Important for async operations
+import asyncio
 import json
-os.environ["BOT_TIMEZONE"] = "Asia/Kolkata" 
-
-from dotenv import load_dotenv
-
-from slack_bolt.async_app import AsyncApp # Changed to AsyncApp
-from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler # Changed to AsyncSocketModeHandler
-
-# Import our modular services
-from services.tasks import reminders
-from services import knowledge_base as knowledge_base_service
-
 from datetime import datetime, timedelta
 import pytz
 
+# Ensure BOT_TIMEZONE is set before importing things that might use it implicitly,
+# or ensure it's explicitly used with pytz.
+# This line is good for development default, but load_dotenv will override if present.
+os.environ["BOT_TIMEZONE"] = "Asia/Kolkata"
+
+from dotenv import load_dotenv
+
+from slack_bolt.async_app import AsyncApp
+from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
+from slack_sdk.errors import SlackApiError # Import SlackApiError for proper error handling
+
+# Import our modular services
+from services.tasks import reminders # Ensure this path is correct
+from services import knowledge_base as knowledge_base_service
+from services import oncall as oncall_service # NEW: Import the oncall service
+
 # Configure logging for the application
-logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(levelname)s - %(message)s') # Set to DEBUG
+logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
 # Load environment variables from .env file
@@ -27,7 +32,7 @@ load_dotenv()
 # --- Environment Variables ---
 SLACK_BOT_TOKEN = os.environ.get("SLACK_BOT_TOKEN")
 SLACK_APP_TOKEN = os.environ.get("SLACK_APP_TOKEN")
-SLACK_SIGNING_SECRET = os.environ.get("SLACK_SIGNING_SECRET") # Added SLACK_SIGNING_SECRET for AsyncApp
+SLACK_SIGNING_SECRET = os.environ.get("SLACK_SIGNING_SECRET")
 NETTOOLS_BOT_CHANNEL_ID = os.environ.get("NETTOOLS_BOT_CHANNEL_ID")
 BOT_TIMEZONE_STR = os.environ.get("BOT_TIMEZONE", "UTC") # Get timezone from .env or default to UTC
 
@@ -35,9 +40,9 @@ logger.info(f"Loaded NETTOOLS_BOT_CHANNEL_ID from .env: '{NETTOOLS_BOT_CHANNEL_I
 logger.info(f"Using BOT_TIMEZONE: '{BOT_TIMEZONE_STR}'")
 
 # Initializes your app with your bot token and socket mode handler
-app = AsyncApp( # Changed to AsyncApp
+app = AsyncApp(
     token=SLACK_BOT_TOKEN,
-    signing_secret=SLACK_SIGNING_SECRET # Signing secret is required for AsyncApp
+    signing_secret=SLACK_SIGNING_SECRET
 )
 
 # --- GLOBAL ADMIN MESSAGE BLOCK (Moved to global scope) ---
@@ -52,28 +57,37 @@ admin_reload_message_block = {
 }
 
 # --- Initialize Modular Services ---
-async def initialize_all_services(): # Made async to allow awaiting reminder system init
+async def initialize_all_services():
     """Initializes all modular services, passing the app.client to those that need it."""
     # Ensure reminders module receives the client for API calls (e.g., users.info)
-    reminders.initialize_reminder_system(app.client) # Pass app.client instead of app
+    # The BOT_TIMEZONE_STR is now managed within reminders.py via os.getenv,
+    # so we don't pass it here explicitly anymore, but ensure it's set in the env.
+    reminders.initialize_reminder_system(app.client) 
     knowledge_base_service.initialize_knowledge_base_system()
+    
+    # FIX: Pass BOT_TIMEZONE_STR to the oncall service initialization
+    if oncall_service.initialize_oncall_service(BOT_TIMEZONE_STR):
+        logger.info("PagerDuty On-Call service initialized successfully.")
+    else:
+        logger.critical("Failed to initialize PagerDuty On-Call service. Bot may not function correctly without it.")
+
     logger.info("All modular services initialized.")
 
 # --- Middleware for Logging ---
 @app.middleware
-async def log_middleware_events(body, logger, next): # Made async
+async def log_middleware_events(body, logger, next):
     """
     Logs the incoming event body from Slack.
     """
     logger.debug("--- Incoming Event Body (from middleware) ---")
-    logger.debug(json.dumps(body, indent=2)) # Pretty print JSON
+    logger.debug(json.dumps(body, indent=2))
     logger.debug("---------------------------------------------")
-    await next() # Await next
+    await next()
 
 # --- Slack Event Handlers ---
 
 @app.event("app_mention")
-async def handle_app_mention(body, say, logger): # Made async
+async def handle_app_mention(body, say, logger):
     """
     Handles mentions of the bot in a channel.
     This event is triggered specifically when the bot is @mentioned.
@@ -84,10 +98,10 @@ async def handle_app_mention(body, say, logger): # Made async
     channel_id = body["event"]["channel"]
     logger.info(f"App mention event received from {user_id} in {channel_id}: {text}")
 
-    bot_user_id = body['context']['bot_user_id'] # Context is available in async app_mention
+    bot_user_id = body['context']['bot_user_id']
     cleaned_text = text.split(f"<@{bot_user_id}>", 1)[-1].strip()
 
-    await general_message_handler_logic( # Await
+    await general_message_handler_logic(
         text_raw=cleaned_text,
         user_id=user_id,
         channel_id=channel_id,
@@ -97,13 +111,13 @@ async def handle_app_mention(body, say, logger): # Made async
 
 
 @app.event("message")
-async def general_message_handler(message, say, logger): # Made async
+async def general_message_handler(message, say, logger):
     """
     Handles all incoming Slack messages, filtering for bot mentions
     or messages in the dedicated bot channel, and dispatches commands
     to appropriate service modules.
     """
-    user_id = message.get("user") # Use .get for safety, as some subtypes might lack 'user'
+    user_id = message.get("user")
     channel_id = message.get("channel")
     text_raw = message.get("text")
 
@@ -113,7 +127,7 @@ async def general_message_handler(message, say, logger): # Made async
         return
 
     # Ignoring specific subtypes that are not direct user messages (e.g., edits, joins)
-    if message.get("subtype") and message["subtype"] != "message_changed": # message_changed means an edit, where text might be null for file uploads etc.
+    if message.get("subtype") and message["subtype"] != "message_changed":
         logger.debug(f"Ignoring message with subtype: {message.get('subtype')} - {text_raw}")
         return
 
@@ -123,7 +137,7 @@ async def general_message_handler(message, say, logger): # Made async
 
     bot_user_id = None
     try:
-        auth_test_response = await app.client.auth_test() # Await
+        auth_test_response = await app.client.auth_test()
         if auth_test_response and auth_test_response.get('ok'):
             bot_user_id = auth_test_response['user_id']
             logger.debug(f"Bot User ID: {bot_user_id}")
@@ -138,15 +152,15 @@ async def general_message_handler(message, say, logger): # Made async
     logger.debug(f"Message received: '{text_raw}' from <@{user_id}> in {channel_id}")
     logger.debug(f"is_direct_mention: {is_direct_mention}")
     logger.debug(f"is_dedicated_channel_or_dm: {is_dedicated_channel_or_dm}")
-    
+
     # Only process if bot is directly mentioned, or if it's in the dedicated channel/DM
     if not is_dedicated_channel_or_dm and not is_direct_mention:
         logger.debug(f"Message not for bot (neither dedicated channel/DM nor direct mention). Ignoring.")
         return
 
     cleaned_text = re.sub(re.escape(f"<@{bot_user_id}>"), "", text_raw).strip() if is_direct_mention else text_raw.strip()
-    
-    await general_message_handler_logic( # Await
+
+    await general_message_handler_logic(
         text_raw=cleaned_text,
         user_id=user_id,
         channel_id=channel_id,
@@ -160,23 +174,63 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
     shared by `app_mention` and `message` event handlers.
     """
     cleaned_text_lower = text_raw.lower()
-    
+
     logger.info(f"Processing command: '{text_raw}' from <@{user_id}> in {channel_id}")
     logger.debug(f"Cleaned Text for processing: '{text_raw}'")
 
+    # --- ON-CALL COMMANDS (NEW FEATURE) ---
+    if re.match(r"^(oncall|who is oncall|oncall today|oncall 1 week)$", cleaned_text_lower):
+        logger.info("Detected 'oncall' command. Presenting on-call options.")
+        blocks = [
+            {
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": f"Hey <@{user_id}>! What on-call information are you looking for?"
+                }
+            },
+            {
+                "type": "actions",
+                "elements": [
+                    {
+                        "type": "button",
+                        "text": {"type": "plain_text", "text": "Today's On-Call", "emoji": True},
+                        "value": "today_oncall", # Value passed to the action handler
+                        "action_id": "oncall_today_button" # Unique ID for this button action
+                    },
+                    {
+                        "type": "button",
+                        "text": {"type": "plain_text", "text": "Next 7 Days", "emoji": True},
+                        "value": "1_week_oncall", # Value passed to the action handler
+                        "action_id": "oncall_1week_button" # Unique ID for this button action
+                    }
+                ]
+            }
+        ]
+        try:
+            await say_function(blocks=blocks, text="On-call options")
+        except Exception as e:
+            logger.error(f"Error sending on-call options message: {e}", exc_info=True)
+            await say_function(channel=channel_id, blocks=[
+                {"type": "section", "text": {"type": "mrkdwn", "text": f"Oops, something went wrong presenting on-call options. Error: {e}"}},
+                {"type": "divider"}
+            ])
+        return
+
     # --- REMINDER COMMANDS ---
-    if cleaned_text_lower.startswith("remind"):
+    # This now directly calls the reminders module's command handler
+    if cleaned_text_lower.startswith("remind") or cleaned_text_lower.startswith("reminder") or cleaned_text_lower.startswith("reminders"):
         logger.info("Detected 'remind' command. Dispatching to reminder handler.")
         try:
-            await reminders.handle_reminder_command( # Await
-                text_after_mention=text_raw,
+            await reminders.handle_reminder_command(
+                text_after_mention=text_raw, # Pass the raw text as `handle_reminder_command` now expects it
                 user_id=user_id,
-                channel_id=channel_id, # Keep this to allow explicit channel reminders
+                channel_id=channel_id, 
                 say_function=say_function
             )
         except Exception as e:
             logger.error(f"Error in reminder handler: {e}", exc_info=True)
-            await say_function(channel=channel_id, blocks=[ # Explicitly pass channel
+            await say_function(channel=channel_id, blocks=[
                 {"type": "section", "text": {"type": "mrkdwn", "text": f"Oops, something went wrong with the reminder command. Error: {e}"}},
                 {"type": "divider"}
             ])
@@ -189,7 +243,7 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
 
         if match_general_help:
             logger.info("Received general help command.")
-            
+
             general_text_block = {
                 "type": "section",
                 "text": {
@@ -202,16 +256,20 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
             }
             blocks = [general_text_block]
 
-            tasks_section_header = {
+            # --- Tasks Section ---
+            blocks.append({
                 "type": "section",
                 "text": {
                     "type": "mrkdwn",
-                    "text": "*Tasks:*"
+                    "text": "*🚀 Tasks:*\n"
+                            "• `remind me to <message> at <time>`: Set a personal reminder.\n"
+                            "• `remind #<channel> to <message> at <time>`: Set a channel reminder.\n"
+                            "• `remind help`: Get more details on reminder commands."
+                    # You can add more task-related commands here
                 }
-            }
-            blocks.append(tasks_section_header)
-
-            reminders_button_block = {
+            })
+            # Add a button for general reminder help as you had
+            blocks.append({
                 "type": "actions",
                 "elements": [
                     {
@@ -222,22 +280,24 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                         "style": "primary"
                     }
                 ]
-            }
-            blocks.append(reminders_button_block)
-            
+            })
             blocks.append({"type": "divider"})
 
-            kb_section_header = {
+            # --- Knowledge Base Services Section ---
+            blocks.append({
                 "type": "section",
                 "text": {
                     "type": "mrkdwn",
-                    "text": "\n📚 *Knowledge Base Services:*\nClick a button below to explore our documentation for various services."
+                    "text": "\n📚 *Knowledge Base Services:*\n"
+                            "• `services`: See all available knowledge base topics.\n"
+                            "• `kb <topic>`: Search the knowledge base for a specific topic (e.g., `kb alert` for alert docs).\n"
+                            "• `help <service name>`: Get detailed help for a specific service (e.g., `help logging`).\n"
+                            "Click a button below to explore our documentation for various services."
                 }
-            }
-            blocks.append(kb_section_header)
+            })
 
             kb_service_button_blocks = knowledge_base_service.get_all_services_buttons()
-            
+
             if kb_service_button_blocks:
                 blocks.extend(kb_service_button_blocks)
             else:
@@ -248,37 +308,80 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                         "text": "_(No knowledge base services currently available. Please ensure .md files exist in your `docs/` directory.)_"
                     }
                 })
-            
-            blocks.append(admin_reload_message_block)
+            blocks.append({"type": "divider"})
 
+            # --- On-Call Information Section ---
             blocks.append({
                 "type": "section",
                 "text": {
                     "type": "mrkdwn",
-                    "text": "\nWhat can I do for you? ✨"
+                    "text": "*📞 On-Call Information*\n"
+                            "Get the current on-call schedule from PagerDuty:\n"
+                            "• `oncall today`: See who's primary on-call today.\n"
+                            "• `oncall next 7 days`: See the full schedule for the next week."
+                }
+            })
+            # Buttons for immediate on-call actions within the help message
+            blocks.append({
+                "type": "actions",
+                "elements": [
+                    {
+                        "type": "button",
+                        "action_id": "oncall_today_button_from_help", # New action_id to distinguish
+                        "text": {
+                            "type": "plain_text",
+                            "text": "Today's On-Call",
+                            "emoji": True
+                        },
+                        "value": "today_oncall"
+                    },
+                    {
+                        "type": "button",
+                        "action_id": "oncall_1week_button_from_help", # New action_id to distinguish
+                        "text": {
+                            "type": "plain_text",
+                            "text": "Next 7 Days On-Call",
+                            "emoji": True
+                        },
+                        "value": "1_week_oncall"
+                    }
+                ]
+            })
+            blocks.append({"type": "divider"})
+
+
+            # --- Admin message block (Optional, can be conditionally shown) ---
+            blocks.append(admin_reload_message_block)
+            blocks.append({"type": "divider"})
+
+            # --- Closing message ---
+            blocks.append({
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": "What can I do for you? ✨"
                 }
             })
 
-            blocks.append({"type": "divider"})
 
             try:
-                await say_function(text="Nettools Bot Help", blocks=blocks) # Await
+                await say_function(text="Nettools Bot Help", blocks=blocks)
             except Exception as e:
                 logger.error(f"Error sending general help message: {e}", exc_info=True)
         elif match_service_help:
             service_query = match_service_help.group(2).lower()
-            
+
             matched_service_key = knowledge_base_service.find_matching_service(service_query)
 
             if matched_service_key:
                 logger.info(f"Received help for service: '{matched_service_key}' (original query: '{service_query}').")
                 blocks, fallback_text = knowledge_base_service.get_service_help_blocks(matched_service_key, user_id=user_id)
-                
+
                 blocks.append(admin_reload_message_block)
                 blocks.append({"type": "divider"})
 
                 try:
-                    await say_function(text=fallback_text, blocks=blocks) # Await
+                    await say_function(text=fallback_text, blocks=blocks)
                 except Exception as e:
                     logger.error(f"Error sending service help message: {e}", exc_info=True)
             else:
@@ -289,7 +392,7 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                     {"type": "divider"}
                 ]
                 try:
-                    await say_function(blocks=response_blocks) # Await
+                    await say_function(blocks=response_blocks)
                 except Exception as e:
                     logger.error(f"Error sending unknown service help message: {e}", exc_info=True)
         return
@@ -306,9 +409,9 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                         "Click a button below to explore their documentation."
             }
         }
-        
+
         all_blocks = [intro_block]
-        
+
         service_buttons_blocks = knowledge_base_service.get_all_services_buttons()
         if service_buttons_blocks:
             all_blocks.extend(service_buttons_blocks)
@@ -320,12 +423,12 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                     "text": "_(No knowledge base services currently available. Please ensure .md files exist in your `docs/` directory.)_"
                 }
             })
-        
+
         all_blocks.append(admin_reload_message_block)
         all_blocks.append({"type": "divider"})
 
         try:
-            await say_function(text="Available Services", blocks=all_blocks) # Await
+            await say_function(text="Available Services", blocks=all_blocks)
         except Exception as e:
             logger.error(f"Error sending 'services' command response: {e}", exc_info=True)
         return
@@ -339,14 +442,14 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                 {"type": "section", "text": {"type": "mrkdwn", "text": "✅ Knowledge base reloaded successfully!"}},
                 {"type": "divider"}
             ]
-            await say_function(blocks=response_blocks) # Await
+            await say_function(blocks=response_blocks)
         except Exception as e:
             logger.error(f"Error reloading knowledge base: {e}", exc_info=True)
             response_blocks = [
                 {"type": "section", "text": {"type": "mrkdwn", "text": f"❌ Failed to reload knowledge base. Error: {e}"}},
                 {"type": "divider"}
             ]
-            await say_function(blocks=response_blocks) # Await
+            await say_function(blocks=response_blocks)
         return
 
     # --- KNOWLEDGE BASE QUERY ---
@@ -358,10 +461,10 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
             blocks.append(admin_reload_message_block)
             blocks.append({"type": "divider"})
             try:
-                await say_function(text=fallback_text, blocks=blocks) # Await
+                await say_function(text=fallback_text, blocks=blocks)
             except Exception as e:
                 logger.error(f"Error sending KB query response: {e}", exc_info=True)
-                await say_function(blocks=[ # Await
+                await say_function(blocks=[
                     {"type": "section", "text": {"type": "mrkdwn", "text": f"Oops, something went wrong when trying to send the knowledge base response. Error: {e}"}},
                     {"type": "divider"}
                 ])
@@ -373,109 +476,120 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                     {"type": "divider"}
                 ]
                 try:
-                    await say_function(blocks=response_blocks) # Await
+                    await say_function(blocks=response_blocks)
                 except Exception as e:
                     logger.error(f"Error sending 'did not understand' message: {e}", exc_info=True)
 
 # --- Action Handlers (for interactive components like buttons) ---
 
+# NEW: On-call button click handlers
+# Add the new action IDs from the help message here
+@app.action("oncall_today_button")
+@app.action("oncall_today_button_from_help") # Handler for the button from the help message
+async def handle_oncall_today_button_click(ack, body, respond, logger):
+    await ack()
+    user_id = body["user"]["id"]
+    logger.info(f"User <@{user_id}> clicked 'Today's On-Call' button.")
+    blocks, fallback_text = oncall_service.get_oncall_today_slack_blocks(user_id)
+    await respond(blocks=blocks, text=fallback_text)
+
+# Add the new action IDs from the help message here
+@app.action("oncall_1week_button")
+@app.action("oncall_1week_button_from_help") # Handler for the button from the help message
+async def handle_oncall_1week_button_click(ack, body, respond, logger):
+    await ack()
+    user_id = body["user"]["id"]
+    logger.info(f"User <@{user_id}> clicked 'Next 7 Days' button.")
+    blocks, fallback_text = oncall_service.get_oncall_1week_slack_blocks(user_id)
+    await respond(blocks=blocks, text=fallback_text)
+
+
 @app.action(re.compile(r"^([a-zA-Z0-9_-]+)_topic_query_button_.*"))
-async def handle_kb_button_click(ack, body, say, logger): # Made async
+async def handle_kb_button_click(ack, body, say, logger):
     """
     Handles clicks on dynamic knowledge base topic buttons by delegating to the KB service.
     (These are buttons within a *specific* service's help or query response)
     """
-    await ack() # Await
+    await ack()
     user_id = body["user"]["id"]
     channel_id = body["channel"]["id"]
-    
-    action_id = body["actions"][0]["action_id"]
-    selected_query = body["actions"][0]["value"] # The value of the button is the query string.
 
-    # Extract the service name from the action_id using regex group 1.
+    action_id = body["actions"][0]["action_id"]
+    selected_query = body["actions"][0]["value"]
+
     match = re.match(r"^([a-zA-Z0-9_-]+)_topic_query_button_.*", action_id)
     if not match:
         logger.error(f"Could not parse service name from action_id: {action_id}")
-        await say(channel=channel_id, blocks=[ # Explicitly pass channel
+        await say(channel=channel_id, blocks=[
             {"type": "section", "text": {"type": "mrkdwn", "text": "Error: Could not determine service for this action."}},
             {"type": "divider"}
         ])
         return
-    
+
     service_name = match.group(1)
 
     logger.info(f"User <@{user_id}> clicked {service_name} button for query: '{selected_query}' in channel {channel_id}")
 
-    # Delegate button query processing to the knowledge base service
     blocks, fallback_text = knowledge_base_service.process_button_query(
         service_name, selected_query, user_id
     )
-    
-    # Add admin message here for KB button click responses
+
     blocks.append(admin_reload_message_block)
 
-    # Add the horizontal divider at the end of the response
     blocks.append({"type": "divider"})
 
-    # Send the response to the channel where the button was clicked.
     try:
-        await say(channel=channel_id, text=fallback_text, blocks=blocks) # Await, Explicitly pass channel
+        await say(channel=channel_id, text=fallback_text, blocks=blocks)
     except Exception as e:
         logger.error(f"Error sending button action response: {e}", exc_info=True)
-        await say(channel=channel_id, blocks=[ # Await, Explicitly pass channel
+        await say(channel=channel_id, blocks=[
             {"type": "section", "text": {"type": "mrkdwn", "text": f"Oops, something went wrong when trying to send the button response. Error: {e}"}},
             {"type": "divider"}
         ])
 
 @app.action(re.compile(r"^service_help_button_.*"))
-async def handle_service_help_button_click(ack, body, say, logger): # Made async
+async def handle_service_help_button_click(ack, body, say, logger):
     """
     Handles clicks on the new top-level service help buttons.
     (These are buttons from the general `help` command that lead to a specific service's help)
     """
-    await ack() # Await
+    await ack()
     user_id = body["user"]["id"]
     channel_id = body["channel"]["id"]
-    
+
     action_id = body["actions"][0]["action_id"]
-    # The value of this button is the service_key itself, but it needs underscore->hyphen conversion
     service_key_from_value = body["actions"][0]["value"]
-    service_key = service_key_from_value.replace('_', '-') # Convert underscores to hyphens for lookup
+    service_key = service_key_from_value.replace('_', '-')
 
     logger.info(f"User <@{user_id}> clicked service help button for service: '{service_key}' in channel {channel_id}")
 
-    # Use the existing get_service_help_blocks to display help and topic buttons for this service
     blocks, fallback_text = knowledge_base_service.get_service_help_blocks(service_key, user_id)
-    
-    # Add admin message here for top-level service help button responses
+
     blocks.append(admin_reload_message_block)
 
-    # Add the horizontal divider at the end of the response
     blocks.append({"type": "divider"})
 
     try:
-        await say(channel=channel_id, text=fallback_text, blocks=blocks) # Await, Explicitly pass channel
+        await say(channel=channel_id, text=fallback_text, blocks=blocks)
     except Exception as e:
         logger.error(f"Error sending service help button response: {e}", exc_info=True)
-        await say(channel=channel_id, blocks=[ # Await, Explicitly pass channel
+        await say(channel=channel_id, blocks=[
             {"type": "section", "text": {"type": "mrkdwn", "text": f"Oops, something went wrong when trying to send the service help. Error: {e}"}},
             {"type": "divider"}
         ])
 
 @app.action("general_remind_help_button")
-async def handle_general_remind_help_button_click(ack, body, say, logger): # Made async
+async def handle_general_remind_help_button_click(ack, body, say, logger):
     """
     Handles the click on the 'Reminders' button from the general help menu.
     """
-    await ack() # Await
+    await ack()
     user_id = body["user"]["id"]
     channel_id = body["channel"]["id"]
     logger.info(f"User <@{user_id}> clicked general reminders help button in channel {channel_id}")
-    
-    # Directly call the reminder handler's help function
-    # The reminders service's handle_reminder_command expects 'help' as the text_after_mention for its help.
+
     try:
-        await reminders.handle_reminder_command( # Await
+        await reminders.handle_reminder_command(
             text_after_mention="help",
             user_id=user_id,
             channel_id=channel_id,
@@ -483,23 +597,20 @@ async def handle_general_remind_help_button_click(ack, body, say, logger): # Mad
         )
     except Exception as e:
         logger.error(f"Error handling general remind help button: {e}", exc_info=True)
-        await say(channel=channel_id, blocks=[ # Await, Explicitly pass channel
+        await say(channel=channel_id, blocks=[
             {"type": "section", "text": {"type": "mrkdwn", "text": f"Oops, something went wrong when trying to get reminder help. Error: {e}"}},
             {"type": "divider"}
         ])
 
 # --- DEDICATED HANDLER FOR QUICK REMINDER BUTTONS (e.g., 5 sec, 5 min, 1 hour) ---
 # This handler is specific to the quick reminder buttons. It opens an ephemeral message for text input.
-@app.action(re.compile(r"^quick_reminder_(\d+)_(\w+)$"))
-async def handle_quick_reminder_button_click(ack, body, say, logger): # Made async
+@app.action(re.compile(r"^quick_reminder_(\d+)_(\w+)$")) 
+async def handle_quick_reminder_button_click(ack, body, say, logger):
     await ack()
-
     user_id = body["user"]["id"]
     channel_id = body["channel"]["id"] # Original channel for ephemeral response
     action_id = body["actions"][0]["action_id"]
-    
     logger.info(f"User <@{user_id}> clicked quick reminder button: {action_id}")
-
     time_value = 0
     time_unit_str = ""
 
@@ -507,7 +618,7 @@ async def handle_quick_reminder_button_click(ack, body, say, logger): # Made asy
     if match:
         time_value = int(match.group(1))
         unit_raw = match.group(2)
-        
+
         # Map raw unit string to standard timedelta arguments
         if unit_raw in ["sec", "secs"]:
             time_unit_str = "seconds"
@@ -517,6 +628,9 @@ async def handle_quick_reminder_button_click(ack, body, say, logger): # Made asy
             time_unit_str = "hours"
         elif unit_raw in ["day", "days"]:
             time_unit_str = "days"
+        elif unit_raw == "9am": # Special case for tomorrow_9am
+            time_unit_str = "tomorrow_9am"
+            time_value = 0 # Not a simple delta, handled specially
         else:
             logger.error(f"Unrecognized unit_raw '{unit_raw}' from action_id: {action_id}")
             await say(channel=channel_id, text=f"Sorry, I couldn't understand the time unit for '{unit_raw}'. Please try again.")
@@ -526,42 +640,46 @@ async def handle_quick_reminder_button_click(ack, body, say, logger): # Made asy
         await say(channel=channel_id, text=f"Sorry, there was an unexpected issue with that quick reminder button. Please try again.")
         return
 
-    delta = None
+    # Calculate scheduled_time based on selected quick reminder
+    # Use reminders.BOT_TIMEZONE for consistency with reminders.py parsing logic
+    current_time_in_bot_tz = datetime.now(reminders.BOT_TIMEZONE) 
+    scheduled_time = None
+
     if time_unit_str == "seconds":
-        delta = timedelta(seconds=time_value)
+        scheduled_time = current_time_in_bot_tz + timedelta(seconds=time_value)
     elif time_unit_str == "minutes":
-        delta = timedelta(minutes=time_value)
+        scheduled_time = current_time_in_bot_tz + timedelta(minutes=time_value)
     elif time_unit_str == "hours":
-        delta = timedelta(hours=time_value)
+        scheduled_time = current_time_in_bot_tz + timedelta(hours=time_value)
     elif time_unit_str == "days":
-        delta = timedelta(days=time_value)
+        scheduled_time = current_time_in_bot_tz + timedelta(days=time_value)
+    elif time_unit_str == "tomorrow_9am":
+        tomorrow = current_time_in_bot_tz + timedelta(days=1)
+        scheduled_time = tomorrow.replace(hour=9, minute=0, second=0, microsecond=0)
     
-    if delta is None:
-        logger.error(f"Final delta calculation failed: delta is None for time_unit_str='{time_unit_str}', time_value='{time_value}' (from action_id: {action_id})")
+    if scheduled_time is None:
+        logger.error(f"Failed to calculate scheduled time for action_id: {action_id}")
         await say(channel=channel_id, text=f"Sorry, I had trouble calculating the time for that quick reminder. Please try again.")
         return
-    
-    current_time_in_bot_tz = datetime.now(pytz.timezone(BOT_TIMEZONE_STR))
-    scheduled_time = current_time_in_bot_tz + delta
-    
+
     payload_for_submit = {
         "time": scheduled_time.timestamp(),
-        "channel": user_id, # Target channel for the reminder is the user's DM
-        "user": user_id     # The user who set the reminder
+        "channel": channel_id, # Target channel for the reminder
+        "user": user_id      # The user who set the reminder
     }
     encoded_payload = json.dumps(payload_for_submit)
 
     try:
-        await app.client.chat_postEphemeral( # Await
+        await app.client.chat_postEphemeral(
             channel=channel_id,
             user=user_id,
-            text=f"What should I remind you about in {time_value} {time_unit_str.replace('s', '')}{'s' if time_value > 1 else ''}?",
+            text=f"What should I remind you about {('in ' + str(time_value) + ' ' + time_unit_str.replace('s', '') + ('s' if time_value > 1 else '')) if time_unit_str != 'tomorrow_9am' else 'tomorrow at 9 AM'}?",
             blocks=[
                 {
                     "type": "section",
                     "text": {
                         "type": "mrkdwn",
-                        "text": f"What should I remind you about in *{time_value} {time_unit_str.replace('s', '')}{'s' if time_value > 1 else ''}*?"
+                        "text": f"What should I remind you about *{('in ' + str(time_value) + ' ' + time_unit_str.replace('s', '') + ('s' if time_value > 1 else '')) if time_unit_str != 'tomorrow_9am' else 'tomorrow at 9 AM'}*?"
                     }
                 },
                 {
@@ -596,66 +714,86 @@ async def handle_quick_reminder_button_click(ack, body, say, logger): # Made asy
 
 
 @app.action("submit_quick_reminder_message")
-async def handle_submit_quick_reminder_message(ack, body, say, logger): # Made async
+async def handle_submit_quick_reminder_message(ack, body, say, logger):
     await ack()
 
     user_id = body["user"]["id"]
-    current_context_channel_id = body["channel"]["id"] 
-    
+    current_context_channel_id = body["channel"]["id"]
+
     try:
         reminder_message = body["state"]["values"]["reminder_text_input_block"]["reminder_text_input_action"]["value"]
         decoded_payload = json.loads(body["actions"][0]["value"])
-        
+
         scheduled_time_timestamp = decoded_payload["time"]
-        target_channel_for_reminder = decoded_payload["channel"] 
+        target_channel_for_reminder = decoded_payload["channel"]
         target_user_for_reminder = decoded_payload["user"]
-        
-        # Convert to a timezone-aware datetime in BOT_TIMEZONE
-        scheduled_time_bot_tz = datetime.fromtimestamp(scheduled_time_timestamp, tz=pytz.timezone(BOT_TIMEZONE_STR))
+
+        # Convert to a timezone-aware datetime in BOT_TIMEZONE for reminders.set_new_reminder
+        # We need to explicitly localize to BOT_TIMEZONE as it's passed as a naive timestamp.
+        # `reminders.py`'s `set_new_reminder` expects a timezone-aware datetime.
+        scheduled_time_bot_tz = datetime.fromtimestamp(scheduled_time_timestamp, tz=pytz.utc).astimezone(reminders.BOT_TIMEZONE)
 
         logger.info(f"Submitting quick reminder from button for <@{user_id}>: '{reminder_message}' at {scheduled_time_bot_tz} in {target_channel_for_reminder}")
 
-        await reminders.set_new_reminder( # Await
+        # The `set_new_reminder` function in reminders.py now requires `say_function`
+        # so it can send ephemeral error messages.
+        await reminders.set_new_reminder(
             message=reminder_message,
-            scheduled_time=scheduled_time_bot_tz, # Pass the timezone-aware datetime
+            scheduled_time=scheduled_time_bot_tz,
             target_channel=target_channel_for_reminder,
-            user_id=target_user_for_reminder,
-            say_function=say 
+            user_id=target_user_for_reminder, # This is the user who set the reminder
+            say_function=say # Pass the say_function
         )
-        
+
+        # Delete the ephemeral message after submission
+        try:
+            if "message" in body and "ts" in body["message"]:
+                await app.client.chat_deleteEphemeral(
+                    channel=current_context_channel_id,
+                    user=user_id,
+                    message_ts=body["message"]["ts"]
+                )
+                logger.info(f"Deleted ephemeral message for user {user_id} in channel {current_context_channel_id}")
+        except SlackApiError as e:
+            logger.warning(f"Could not delete ephemeral message for user {user_id}: {e}")
+        except Exception as e:
+            logger.warning(f"Unexpected error when trying to delete ephemeral message: {e}")
+
+
+        # Send a new ephemeral confirmation message
+        # The actual confirmation is now handled by set_new_reminder,
+        # but if we removed the ephemeral message, we might want a quick visual.
+        # This part can be adjusted based on desired user experience.
+        # Since `set_new_reminder` already sends a confirmation,
+        # this might be redundant. Let's keep it minimal if `set_new_reminder` confirms.
+        # I'll remove this redundant confirmation for now, relying on set_new_reminder.
+        pass 
+
     except Exception as e:
-        logger.error(f"Error processing quick reminder message submission: {e}", exc_info=True)
-        await say(channel=current_context_channel_id, text=f"Oops, something went wrong when setting your quick reminder. Error: {e}")
+        logger.error(f"Error handling quick reminder message submission for user {user_id}: {e}", exc_info=True)
+        await say(channel=current_context_channel_id, text=f"Oops, something went wrong processing your reminder. Error: {e}")
 
 
-# --- Start Your Bot (main entry point) ---
-async def start_bot(): # Made async
-    """Main async function to start the Slack bot."""
-    if not SLACK_BOT_TOKEN:
-        logger.error("Error: SLACK_BOT_TOKEN environment variable not set.")
-        import sys; sys.exit(1)
-    if not SLACK_APP_TOKEN:
-        logger.error("Error: SLACK_APP_TOKEN environment variable not set (required for Socket Mode).")
-        import sys; sys.exit(1)
-    if not SLACK_SIGNING_SECRET:
-        logger.error("Error: SLACK_SIGNING_SECRET environment variable not set (required for AsyncApp).")
-        import sys; sys.exit(1)
-    if not NETTOOLS_BOT_CHANNEL_ID:
-        logger.warning("Warning: NETTOOLS_BOT_CHANNEL_ID environment variable not set. Bot will only respond to direct mentions or DMs.")
-    if not BOT_TIMEZONE_STR:
-        logger.warning("Warning: BOT_TIMEZONE environment variable not set. Defaulting to 'UTC'.")
+# --- Main entry point ---
+async def main():
+    """
+    Main asynchronous function to initialize services and start the bot.
+    """
+    # 1. Initialize all services within this main async context
+    await initialize_all_services()
+    logger.info("All modular services initialized and ready.")
 
-
-    logger.info("Bot is starting in Socket Mode...")
-    await initialize_all_services() # Await initialization
-    
-    handler = AsyncSocketModeHandler(app, SLACK_APP_TOKEN) # Changed to AsyncSocketModeHandler
-    await handler.start_async() # Await start
+    # 2. Start your app in Socket Mode
+    logger.info("Starting Nettools Bot in Socket Mode...")
+    handler = AsyncSocketModeHandler(app, SLACK_APP_TOKEN)
+    # The start_async() method itself will run and manage the event loop
+    await handler.start_async()
 
 if __name__ == "__main__":
+    # Run the main asynchronous function
     try:
-        asyncio.run(start_bot()) # Use asyncio.run to run the async main function
+        asyncio.run(main())
     except KeyboardInterrupt:
         logger.info("Bot stopped by user (KeyboardInterrupt).")
     except Exception as e:
-        logger.error(f"An unexpected error occurred: {e}", exc_info=True)
+        logger.error(f"An unhandled error occurred: {e}", exc_info=True)
