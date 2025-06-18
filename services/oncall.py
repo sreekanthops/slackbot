@@ -1,5 +1,4 @@
 # services/oncall.py
-
 import requests
 import os
 from datetime import datetime, timedelta
@@ -38,11 +37,9 @@ def initialize_oncall_service(bot_timezone_str: str):
     This function MUST be called from main.py AFTER load_dotenv() has run.
     """
     global _PD_API_KEY, _PD_USER_EMAIL, _PAGERDUTY_API_HEADERS, _LOCAL_TIMEZONE
-
     # It's now safe to get environment variables as load_dotenv() should have run
     _PD_API_KEY = os.getenv("PAGERDUTY_API_KEY")
     _PD_USER_EMAIL = os.getenv("PAGERDUTY_USER_EMAIL")
-
     logger.info(f"DEBUG_ONCALL_INIT: PAGERDUTY_API_KEY: {'Set' if _PD_API_KEY else 'Not Set'}")
     logger.info(f"DEBUG_ONCALL_INIT: PAGERDUTY_USER_EMAIL: {'Set' if _PD_USER_EMAIL else 'Not Set'}")
 
@@ -65,7 +62,6 @@ def initialize_oncall_service(bot_timezone_str: str):
     except pytz.UnknownTimeZoneError:
         logger.error(f"Unknown timezone specified for BOT_TIMEZONE: {bot_timezone_str}. Defaulting to UTC for display.")
         _LOCAL_TIMEZONE = pytz.utc # Fallback to UTC if timezone is invalid
-
     logger.info("On-call service configuration initialized successfully.")
     return True # Indicate success
 
@@ -112,28 +108,23 @@ def fetch_oncall_schedule_from_pagerduty(user_ids: list, days_in_future: int = 7
         user_id_preview = ', '.join(user_ids[:3]) + ('...' if len(user_ids) > 3 else '')
         logger.debug(f"Attempting to fetch on-call schedule for users [{user_id_preview}] from PagerDuty API "
                      f"({now_utc.strftime('%Y-%m-%d %H:%M UTC')} to {until_utc.strftime('%Y-%m-%d %H:%M UTC')})...")
-
+        
         while more_pages_exist:
             params['offset'] = offset
-
             response = requests.get(
                 f"{PAGERDUTY_BASE_URL}/oncalls",
                 headers=_PAGERDUTY_API_HEADERS,
                 params=params
             )
             response.raise_for_status() # Raises an HTTPError for bad responses (4xx or 5xx)
-
             json_data = response.json()
             data = json_data.get("oncalls", [])
-
             all_oncalls.extend(data)
-
             more_pages_exist = json_data.get('more', False)
             offset += json_data.get('limit', 100)
-
             if more_pages_exist:
                 logger.debug(f"Fetched {len(data)} shifts, more available. Fetching next page from offset {offset}...")
-
+        
         logger.debug(f"Successfully fetched a total of {len(all_oncalls)} on-call entries from PagerDuty API.")
         return all_oncalls
 
@@ -177,9 +168,8 @@ def _consolidate_shifts(shifts: list) -> list:
         else:
             consolidated.append(current_shift) # Add current consolidated block
             current_shift = next_shift # Start new consolidated block
-
+    
     consolidated.append(current_shift) # Add the last consolidated block
-
     return consolidated
 
 def process_oncalls_for_display(raw_oncalls: list) -> dict:
@@ -247,7 +237,7 @@ def process_oncalls_for_display(raw_oncalls: list) -> dict:
         else:
             logger.debug(f"On-call entry for {user_summary} (ID: {user_id}, Index: {shift_index}) "
                            f"has no valid escalation_level (value: {escalation_level}), skipping categorization: {shift_entry}")
-
+    
     processed_users = {}
     for user_id, data in user_data.items():
         # Only add users who have at least one primary or backup shift
@@ -258,7 +248,6 @@ def process_oncalls_for_display(raw_oncalls: list) -> dict:
                 'primary_shifts': _consolidate_shifts(data['primary_raw']),
                 'backup_shifts': _consolidate_shifts(data['backup_raw'])
             }
-
     logger.info(f"Processed on-call data for {len(processed_users)} unique users.")
     return processed_users
 
@@ -268,7 +257,6 @@ async def get_current_oncall_person_for_huddle() -> tuple[str | None, str | None
     Determines the current primary on-call person's Slack ID and PagerDuty name.
     If no primary is found, it attempts to find a current secondary on-call person.
     Leverages the existing fetch and process functions.
-
     Returns:
         tuple (str, str): (slack_user_id, pagerduty_user_name) of the person currently on-call,
                           or (None, None) if no one is found or an error occurs.
@@ -385,7 +373,7 @@ def _format_shift_range_for_slack(shifts: list) -> str:
                 end_date_part = " (ends Tomorrow)"
             else:
                 end_date_part = end_local.strftime(' - %a, %b %d') # E.g., ' - Tue, Jun 18'
-
+        
         time_range_str = f"{start_local.strftime('%I:%M %p')}{end_date_part} - {end_local.strftime('%I:%M %p')}"
 
         # Add schedule name if available and not 'Unknown Schedule'
@@ -403,7 +391,6 @@ def _get_todays_specific_shifts(processed_oncalls: dict, target_date: datetime.d
     Extracts morning, evening, and night shift segments for the given target_date
     from the already processed and consolidated on-call data.
     Ensures that each person appears only once per shift segment (morning, evening, night).
-    
     This function has been modified to show all shifts that occurred on the target date,
     regardless of the current time.
     """
@@ -415,24 +402,20 @@ def _get_todays_specific_shifts(processed_oncalls: dict, target_date: datetime.d
 
     # Define time boundaries for the target date, adjusted to the current _LOCAL_TIMEZONE
     # These represent the *display buckets* for the target_date
- # In _get_todays_specific_shifts:
-# Create naive datetime objects first
     morning_naive = datetime(target_date.year, target_date.month, target_date.day, 6, 0, 0)
     evening_naive = datetime(target_date.year, target_date.month, target_date.day, 18, 0, 0)
     night_naive_start = datetime(target_date.year, target_date.month, target_date.day, 0, 0, 0)
     night_naive_end = datetime(target_date.year, target_date.month, target_date.day, 6, 0, 0)
     last_second_of_day_naive = datetime(target_date.year, target_date.month, target_date.day, 23, 59, 59, 999999)
 
-
     # Then localize them (this is what you're already doing, but making it explicit)
     morning_segment_start = _LOCAL_TIMEZONE.localize(morning_naive)
     morning_segment_end = _LOCAL_TIMEZONE.localize(evening_naive)
-
     evening_segment_start = _LOCAL_TIMEZONE.localize(evening_naive)
     evening_segment_end = _LOCAL_TIMEZONE.localize(last_second_of_day_naive)
-
     night_segment_start = _LOCAL_TIMEZONE.localize(night_naive_start)
     night_segment_end = _LOCAL_TIMEZONE.localize(night_naive_end)
+
     # Use sets to track people already added to a segment to avoid output duplicates
     added_to_morning = set()
     added_to_evening = set()
@@ -451,7 +434,6 @@ def _get_todays_specific_shifts(processed_oncalls: dict, target_date: datetime.d
             if (shift_start_dt_local < morning_segment_end and shift_end_dt_local > morning_segment_start):
                 actual_segment_start = max(shift_start_dt_local, morning_segment_start)
                 actual_segment_end = min(shift_end_dt_local, morning_segment_end)
-
                 if actual_segment_start < actual_segment_end and person_name not in added_to_morning:
                     daily_segments["morning_shift"].append(
                         (person_name, actual_segment_start.strftime("%I:%M %p"), actual_segment_end.strftime("%I:%M %p"))
@@ -462,7 +444,6 @@ def _get_todays_specific_shifts(processed_oncalls: dict, target_date: datetime.d
             if (shift_start_dt_local < evening_segment_end and shift_end_dt_local > evening_segment_start):
                 actual_segment_start = max(shift_start_dt_local, evening_segment_start)
                 actual_segment_end = min(shift_end_dt_local, evening_segment_end)
-
                 if actual_segment_start < actual_segment_end and person_name not in added_to_evening:
                     daily_segments["evening_shift"].append(
                         (person_name, actual_segment_start.strftime("%I:%M %p"), actual_segment_end.strftime("%I:%M %p"))
@@ -474,7 +455,6 @@ def _get_todays_specific_shifts(processed_oncalls: dict, target_date: datetime.d
             if (shift_start_dt_local < night_segment_end and shift_end_dt_local > night_segment_start):
                 actual_segment_start = max(shift_start_dt_local, night_segment_start)
                 actual_segment_end = min(shift_end_dt_local, night_segment_end)
-
                 if actual_segment_start < actual_segment_end and person_name not in added_to_night:
                     daily_segments["night_shift"].append(
                         (person_name, actual_segment_start.strftime("%I:%M %p"), actual_segment_end.strftime("%I:%M %p"))
@@ -483,7 +463,6 @@ def _get_todays_specific_shifts(processed_oncalls: dict, target_date: datetime.d
     return daily_segments
 
 # --- Slack Block Generation Functions (for /oncall command) ---
-
 async def get_oncall_today_slack_blocks(user_id: str) -> tuple[list, str]:
     """
     Fetches and formats today's primary on-call shifts into Slack blocks.
@@ -501,7 +480,6 @@ async def get_oncall_today_slack_blocks(user_id: str) -> tuple[list, str]:
             }
         })
         return blocks, "PagerDuty API not configured."
-    
     if not _LOCAL_TIMEZONE:
         logger.error("BOT_TIMEZONE is not initialized in oncall_service.")
         blocks.append({
@@ -514,7 +492,6 @@ async def get_oncall_today_slack_blocks(user_id: str) -> tuple[list, str]:
         return blocks, "Bot timezone not initialized."
 
     current_date_for_lookup = datetime.now(_LOCAL_TIMEZONE).date()
-
     # Fetch data for today and part of yesterday to capture night shifts that started yesterday
     # but extend into today's early morning. Fetching 2 days in future should be sufficient
     # to ensure all of 'today's' shifts are covered, even if they end tomorrow.
@@ -541,13 +518,13 @@ async def get_oncall_today_slack_blocks(user_id: str) -> tuple[list, str]:
 
     processed_oncalls = process_oncalls_for_display(raw_oncall_data)
     todays_primary_shifts = _get_todays_specific_shifts(processed_oncalls, current_date_for_lookup, level="primary_shifts")
-
+    
     today_formatted = datetime.now(_LOCAL_TIMEZONE).strftime('%Y-%m-%d')
     # Use datetime.now(_LOCAL_TIMEZONE) to get a timezone-aware object for tzname
     now_localized_for_tzname = datetime.now(_LOCAL_TIMEZONE)
-    # timezone_abbr = _LOCAL_TIMEZONE.tzname(now_localized_for_tzname) or 'Unknown Timezone' # <-- OLD LINE CAUSING ERROR
-    timezone_abbr = now_localized_for_tzname.tzname() or 'Unknown Timezone' # <-- NEW LINE
+    timezone_abbr = now_localized_for_tzname.tzname() or 'Unknown Timezone' 
     fallback_text = f"Today's Primary On-Call Schedule ({today_formatted} {timezone_abbr}):"
+
     blocks.append({
         "type": "header",
         "text": {
@@ -623,7 +600,6 @@ async def get_oncall_today_slack_blocks(user_id: str) -> tuple[list, str]:
 
     return blocks, fallback_text
 
-
 async def get_oncall_1week_slack_blocks(user_id: str) -> tuple[list, str]:
     """
     Fetches and formats the next 7 days of on-call shifts into Slack blocks.
@@ -641,7 +617,6 @@ async def get_oncall_1week_slack_blocks(user_id: str) -> tuple[list, str]:
             }
         })
         return blocks, "PagerDuty API not configured."
-    
     if not _LOCAL_TIMEZONE:
         logger.error("BOT_TIMEZONE is not initialized in oncall_service.")
         blocks.append({
@@ -679,12 +654,12 @@ async def get_oncall_1week_slack_blocks(user_id: str) -> tuple[list, str]:
         return blocks, "No on-call shifts found for next 7 days."
 
     processed_oncalls = process_oncalls_for_display(raw_oncall_data)
-
+    
     # Use datetime.now(_LOCAL_TIMEZONE) to get a timezone-aware object for tzname
     now_localized_for_tzname = datetime.now(_LOCAL_TIMEZONE)
-    timezone_abbr = _LOCAL_TIMEZONE.tzname(now_localized_for_tzname) or 'Unknown Timezone'
-    
+    timezone_abbr = now_localized_for_tzname.tzname() or 'Unknown Timezone'
     fallback_text = f"Upcoming 7-Day On-Call Schedule ({timezone_abbr}):"
+
     blocks.append({
         "type": "header",
         "text": {
@@ -726,33 +701,24 @@ async def get_oncall_1week_slack_blocks(user_id: str) -> tuple[list, str]:
             for shift in primary_shifts:
                 start_local = shift['start'].astimezone(_LOCAL_TIMEZONE)
                 end_local = shift['end'].astimezone(_LOCAL_TIMEZONE)
-                
                 # Check if the shift overlaps with the next 7 days from the *current moment*
                 # A shift is relevant if it starts before our 7-day cutoff AND ends after "now"
                 if start_local < seven_days_from_now and end_local > datetime.now(_LOCAL_TIMEZONE):
-                    
                     # Ensure the formatted range doesn't show dates far in the past if a long shift
                     # started before the 7-day window but extends into it.
                     display_start_local = max(start_local, datetime.now(_LOCAL_TIMEZONE))
-
                     start_date_str = display_start_local.strftime('%a, %b %d')
-                    
                     end_date_part = ""
                     if end_local.date() != start_local.date():
                         end_date_part = end_local.strftime(' - %a, %b %d')
-
                     time_range_str = f"{display_start_local.strftime('%I:%M %p')}{end_date_part} - {end_local.strftime('%I:%M %p')}"
-                    
                     schedule_info = ""
                     if shift.get('schedule_summary') and shift['schedule_summary'] != 'Unknown Schedule':
                         schedule_info = f" ({shift['schedule_summary']})"
-                        
                     formatted_primary_shifts.append(f"*{start_date_str}*, {time_range_str}{schedule_info}")
-        
         primary_shift_text = "None"
         if formatted_primary_shifts:
             primary_shift_text = "\n".join([f"• {r}" for r in formatted_primary_shifts])
-
 
         # Filter and format backup shifts for display within the 7-day window
         formatted_backup_shifts = []
@@ -760,26 +726,18 @@ async def get_oncall_1week_slack_blocks(user_id: str) -> tuple[list, str]:
             for shift in backup_shifts:
                 start_local = shift['start'].astimezone(_LOCAL_TIMEZONE)
                 end_local = shift['end'].astimezone(_LOCAL_TIMEZONE)
-
                 # Check if the shift overlaps with the next 7 days from the *current moment*
                 if start_local < seven_days_from_now and end_local > datetime.now(_LOCAL_TIMEZONE):
-                    
                     display_start_local = max(start_local, datetime.now(_LOCAL_TIMEZONE))
-
                     start_date_str = display_start_local.strftime('%a, %b %d')
-                    
                     end_date_part = ""
                     if end_local.date() != start_local.date():
                         end_date_part = end_local.strftime(' - %a, %b %d')
-
                     time_range_str = f"{display_start_local.strftime('%I:%M %p')}{end_date_part} - {end_local.strftime('%I:%M %p')}"
-
                     schedule_info = ""
                     if shift.get('schedule_summary') and shift['schedule_summary'] != 'Unknown Schedule':
                         schedule_info = f" ({shift['schedule_summary']})"
-
                     formatted_backup_shifts.append(f"*{start_date_str}*, {time_range_str}{schedule_info}")
-
         backup_shift_text = "None"
         if formatted_backup_shifts:
             backup_shift_text = "\n".join([f"• {r}" for r in formatted_backup_shifts])
@@ -790,7 +748,6 @@ async def get_oncall_1week_slack_blocks(user_id: str) -> tuple[list, str]:
             user_block_text = f"*👤 {person_display_name}*\n"
             user_block_text += f"> *Primary (Level 1):*\n>{primary_shift_text.replace('\n', '\n>')}\n"
             user_block_text += f"> *Backup (Level >1):*\n>{backup_shift_text.replace('\n', '\n>')}"
-
             blocks.append({
                 "type": "section",
                 "text": {
