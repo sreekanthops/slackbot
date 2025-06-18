@@ -1,3 +1,4 @@
+# services/knowledge_base.py
 import os
 import re
 import logging
@@ -43,13 +44,11 @@ SERVICE_DISPLAY_NAMES = {
     # Add other display names as needed. If a service isn't here, it will default to Title Case of its key.
 }
 
-
 class KnowledgeBaseCore:
     def __init__(self, service_name, readme_path, base_github_url):
         self.service_name = service_name # e.g., "metrics-alerts-sm"
         # Set a user-friendly display name for the service
         self.display_name = SERVICE_DISPLAY_NAMES.get(service_name, service_name.replace('-', ' ').title())
-
         self.readme_path = readme_path
         self.base_github_url = base_github_url
         self.content = self._load_readme_content()
@@ -84,10 +83,8 @@ class KnowledgeBaseCore:
         code_blocks = [] # Stores (start_index, end_index) for each code block
         in_code_block = False
         current_code_block_start_index = -1
-
         lines = self.content.splitlines(keepends=True) # Keep newlines to preserve accurate indices
         current_char_index = 0
-
         for line in lines:
             if code_fence_pattern.match(line):
                 if not in_code_block:
@@ -106,14 +103,11 @@ class KnowledgeBaseCore:
 
         logger.debug(f"KnowledgeBaseCore '{self.service_name}': Detected code blocks: {code_blocks}")
 
-
         # 2. Find headings, excluding those within identified code blocks
         heading_pattern = re.compile(r"^(#+)\s*(.*?)\s*$", re.MULTILINE)
         found_headings_meta = []
-
         for match in heading_pattern.finditer(self.content):
             heading_start_index = match.start()
-
             is_inside_code_block = False
             for cb_start, cb_end in code_blocks:
                 # Check if heading_start_index falls within a code block range.
@@ -122,10 +116,9 @@ class KnowledgeBaseCore:
                 if cb_start < heading_start_index < cb_end:
                     is_inside_code_block = True
                     break
-
             if is_inside_code_block:
                 continue # Skip this match, it's inside a code block
-
+            
             level = len(match.group(1)) # Number of '#' characters
             original_title_text = match.group(2).strip()
 
@@ -134,18 +127,15 @@ class KnowledgeBaseCore:
 
         logger.debug(f"KnowledgeBaseCore '{self.service_name}': Found headings meta: {found_headings_meta}")
 
-
         # 3. Now, iterate through the filtered headings and extract their content
         sections_temp = {}
         section_order_temp = []
-
         for i, (level, original_title_text, start_index) in enumerate(found_headings_meta):
             content_end_index = len(self.content)
             if i + 1 < len(found_headings_meta):
                 content_end_index = found_headings_meta[i+1][2] # Start index of the next heading
-
+            
             full_section_content = self.content[start_index:content_end_index].strip()
-
             normalized_key = self._normalize_section_key(original_title_text)
 
             if normalized_key not in sections_temp: # Prevent duplicates for identical headings
@@ -159,7 +149,6 @@ class KnowledgeBaseCore:
         logger.debug(f"KnowledgeBaseCore '{self.service_name}': Final sections keys: {list(self.sections.keys())}")
         logger.debug(f"KnowledgeBaseCore '{self.service_name}': Final section order: {self.section_order}")
 
-
     def _format_section_for_slack(self, normalized_section_key, original_section_title, section_content):
         # Anchor name: derived directly from original title, lowercased, hyphenated, NO singularization.
         anchor_name = original_section_title.lower().replace(' ', '-')
@@ -170,7 +159,7 @@ class KnowledgeBaseCore:
 
         # Convert Markdown to Slack's mrkdwn format
         slack_formatted_content = section_content
-        slack_formatted_content = re.sub(r'\[(.*?)\]\((.*?)\)', r'<\2|\1>', slack_formatted_content) # [text](link) -> <link|text>
+        slack_formatted_content = re.sub(r'$(.*?)$$(.*?)$', r'<\2|\1>', slack_formatted_content) # [text](link) -> <link|text>
         slack_formatted_content = re.sub(r'\*\*(.*?)\*\*', r'*\1*', slack_formatted_content) # **bold** -> *bold*
         slack_formatted_content = re.sub(r'__(.*?)__', r'*\1*', slack_formatted_content) # __bold__ -> *bold*
 
@@ -181,7 +170,6 @@ class KnowledgeBaseCore:
         slack_formatted_content = re.sub(r'^(#+)\s*.*$', '', slack_formatted_content, flags=re.MULTILINE)
         slack_formatted_content = slack_formatted_content.strip()
 
-
         # Append the "Read full wiki" link, ensuring it uses the original_section_title for display
         if github_link:
             link_text = f"{self.display_name} - {original_section_title} Section"
@@ -191,7 +179,6 @@ class KnowledgeBaseCore:
 
     def get_answer_blocks(self, query, user_id):
         query_lower = query.lower().strip()
-
         found_section_content = None
         section_key = None
 
@@ -211,14 +198,13 @@ class KnowledgeBaseCore:
                 found_section_content = self.sections[key] # This will be (original_title, full_content)
                 section_key = key
                 break
-
+        
         blocks = []
         fallback_text = "I couldn't find information for your query."
 
         if found_section_content:
             original_title_display, content_text = found_section_content
             fallback_text = f"Here's information on {original_title_display} for {self.display_name}."
-
             blocks.append({
                 "type": "section",
                 "text": {
@@ -238,11 +224,9 @@ class KnowledgeBaseCore:
                     snippet_length = 300
                     start_index = max(0, summary_start_index - 50)
                     end_index = start_index + snippet_length
-
                     snippet = content[start_index:end_index]
                     if len(content) > end_index:
                         snippet += "..."
-
                     # Format the snippet with a clear header
                     relevant_content.append(
                         f"🔍 *Found in {original_sec_title_display} Section:*\n"
@@ -273,7 +257,6 @@ class KnowledgeBaseCore:
 
     def get_help_blocks(self, user_id):
         fallback_text = f"Here's how I can help with {self.display_name}."
-
         # Use the base_github_url that was already correctly resolved to the actual repo name
         full_wiki_url = f"{self.base_github_url}/README.md"
 
@@ -287,7 +270,6 @@ class KnowledgeBaseCore:
                                 f"To view the full wiki: <{full_wiki_url}|{self.display_name} Full Wiki>"
             }
         }
-        
         all_blocks_to_return = [initial_message_block]
 
         # Break buttons into multiple action blocks (max 5 per block)
@@ -310,7 +292,6 @@ class KnowledgeBaseCore:
                 "style": "primary",
                 "action_id": f"{self.service_name}_topic_query_button_{section_key.replace('-', '_')}" # Action ID uses underscores
             }
-            
             current_actions_block_elements.append(button_element)
 
             # If the current block has 5 elements, finalize it and start a new one
@@ -325,7 +306,6 @@ class KnowledgeBaseCore:
         return all_blocks_to_return, fallback_text
 
 # --- Module-Level Initialization and Public Functions ---
-
 def initialize_knowledge_base_system():
     """
     Dynamically initializes all knowledge bases by scanning the DOCS_DIR.
@@ -354,6 +334,7 @@ def initialize_knowledge_base_system():
             # Add exact key and space-separated version
             normalized_service_names[service_name_key] = service_name_key
             normalized_service_names[service_name_key.replace('-', ' ')] = service_name_key
+
             # Add specific aliases (e.g., short forms, common misspellings) that map to the service_name_key
             if service_name_key == "metrics-alerts-sm":
                 normalized_service_names["metrics alerts self monitoring"] = service_name_key
@@ -362,8 +343,7 @@ def initialize_knowledge_base_system():
             elif service_name_key == "vun-ticket":
                 normalized_service_names["vulnerability ticket"] = service_name_key
                 normalized_service_names["vun tickets"] = service_name_key
-
-
+            
             try:
                 kb_instance = KnowledgeBaseCore(
                     service_name=service_name_key,
@@ -376,11 +356,9 @@ def initialize_knowledge_base_system():
                 logger.error(f"Error: README file not found for service '{service_name_key}' at '{readme_path}'. Skipping.")
             except Exception as e:
                 logger.error(f"Error loading knowledge base for '{service_name_key}': {e}")
-
-
+    
     if not loaded_knowledge_bases:
         logger.warning("No knowledge bases were loaded. Ensure .md files exist in the 'docs/' directory.")
-
 
 def find_matching_service(query):
     """
@@ -388,10 +366,8 @@ def find_matching_service(query):
     Returns the actual service key (e.g., 'log-alerts') or None if no good match.
     """
     choices = list(normalized_service_names.keys())
-
     # Use token_set_ratio for better partial matches, with a reasonable cutoff
     best_match_tuple = process.extractOne(query, choices, scorer=fuzz.token_set_ratio, score_cutoff=75)
-
     if best_match_tuple:
         matched_user_friendly_name = best_match_tuple[0]
         return normalized_service_names[matched_user_friendly_name]
@@ -404,12 +380,10 @@ def get_service_help_blocks(service_key, user_id):
     if service_key not in loaded_knowledge_bases:
         logger.error(f"Attempted to get help for unknown service: {service_key}")
         return [{"type": "section", "text": {"type": "mrkdwn", "text": f"Sorry, I don't have help information for service: {service_key.replace('-', ' ')}."}}], "Service not found."
-
     kb_instance = loaded_knowledge_bases[service_key]
     # get_help_blocks now returns a list of blocks
-    blocks_list, fallback_text = kb_instance.get_help_blocks(user_id)
+    blocks_list, fallback_text = kb_instance.get_help_blocks(user_id) 
     return blocks_list, fallback_text
-
 
 def get_answer_blocks(service_key, query, user_id):
     """
@@ -418,10 +392,8 @@ def get_answer_blocks(service_key, query, user_id):
     if service_key not in loaded_knowledge_bases:
         logger.error(f"Attempted to get answer for unknown service: {service_key}")
         return [{"type": "section", "text": {"type": "mrkdwn", "text": f"Sorry, I can't find information for service: {service_key.replace('-', ' ')}."}}], "Service not found."
-
     kb_instance = loaded_knowledge_bases[service_key]
     return kb_instance.get_answer_blocks(query, user_id)
-
 
 def process_query_command(cleaned_text, user_id):
     """
@@ -430,7 +402,6 @@ def process_query_command(cleaned_text, user_id):
     """
     detected_service_key = None
     remaining_query = cleaned_text.lower()
-
     best_match_score = 0
     best_match_length = 0
     potential_service_key = None
@@ -442,10 +413,8 @@ def process_query_command(cleaned_text, user_id):
             # Ensure it's a full word match or followed by a space
             if len(cleaned_text.lower()) == len(user_friendly_name) or \
                (len(cleaned_text.lower()) > len(user_friendly_name) and cleaned_text.lower()[len(user_friendly_name)] == ' '):
-                
                 # Use fuzzy logic for the match, but only for the prefix
                 score = fuzz.token_set_ratio(user_friendly_name, cleaned_text.lower()[:len(user_friendly_name) + (1 if len(cleaned_text.lower()) > len(user_friendly_name) else 0)])
-                
                 # A score of 80 or more is a good confidence match for a service name
                 if score > best_match_score and score >= 80:
                     best_match_score = score
@@ -485,7 +454,6 @@ def process_button_query(service_name, selected_query, user_id):
     if service_name not in loaded_knowledge_bases:
         logger.error(f"Button clicked for unknown service: {service_name}")
         return [{"type": "section", "text": {"type": "mrkdwn", "text": f"Sorry, I don't have information for '{service_name.replace('-', ' ')}'."}}], "Service not found."
-
     kb_instance = loaded_knowledge_bases[service_name]
     return kb_instance.get_answer_blocks(selected_query, user_id)
 
@@ -515,7 +483,6 @@ def get_all_services_buttons():
     for service_key in sorted_service_keys:
         kb_instance = loaded_knowledge_bases[service_key]
         button_text = kb_instance.display_name # Use the user-friendly display name
-
         if len(button_text) > 75: # Slack button text limit
             button_text = button_text[:72] + "..."
 
@@ -526,7 +493,6 @@ def get_all_services_buttons():
             "style": "primary", # Make them primary buttons
             "action_id": f"service_help_button_{service_key.replace('-', '_')}" # Unique action_id
         }
-
         current_actions_block_elements.append(button_element)
 
         # If the current block has 5 elements, or if this is the last button, finalize the current block
@@ -537,5 +503,5 @@ def get_all_services_buttons():
     # Add any remaining buttons in the last (potentially not full) block
     if current_actions_block_elements:
         all_action_blocks.append({"type": "actions", "elements": current_actions_block_elements})
-    
+
     return all_action_blocks
