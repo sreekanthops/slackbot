@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 os.environ.setdefault("BOT_TIMEZONE", "Asia/Kolkata")
 BOT_TIMEZONE_STR = os.environ.get("BOT_TIMEZONE", "UTC")
 NETTOOLS_BOT_CHANNEL_ID = os.environ.get("NETTOOLS_BOT_CHANNEL_ID")
+
 logger.info(f"Using BOT_TIMEZONE: '{BOT_TIMEZONE_STR}'")
 logger.info(f"Loaded NETTOOLS_BOT_CHANNEL_ID from .env: '{NETTOOLS_BOT_CHANNEL_ID}'")
 
@@ -68,18 +69,14 @@ async def initialize_all_services(client: AsyncWebClient):
     """
     initialize_task_service(data_dir=DATA_DIR)
     logger.info("Task service initialized.")
-
     reminders.initialize_reminder_system(client)
     logger.info("Reminder system initialized.")
-
     knowledge_base_service.initialize_knowledge_base_system()
     logger.info("Knowledge base service initialized.")
-
     # Correctly initialize oncall_service with the timezone string
     oncall_service.initialize_oncall_service(BOT_TIMEZONE_STR)
     oncall_service.set_slack_client_for_oncall_service(client) # Set the Slack client for oncall service
     logger.info("On-call service initialized.")
-
     logger.info("All modular services initialized.")
 
 # --- Custom Middleware (optional, but good for debugging) ---
@@ -266,19 +263,15 @@ async def general_message_handler(message, say, logger):
     user_id = message.get("user")
     channel_id = message.get("channel")
     text_raw = message.get("text")
-
     if message.get("subtype") == "bot_message" or "bot_id" in message or user_id is None:
         logger.debug(f"Ignoring message from bot or without user: {message.get('subtype') or message.get('bot_id')}")
         return
-
     if message.get("subtype") and message["subtype"] != "message_changed":
         logger.debug(f"Ignoring message with subtype: {message.get('subtype')} - {text_raw}")
         return
-
     if text_raw is None:
         logger.debug(f"Ignoring message with no text content: {message}")
         return
-
     bot_user_id = None
     try:
         auth_test_response = await app.client.auth_test()
@@ -288,20 +281,15 @@ async def general_message_handler(message, say, logger):
     except Exception as e:
         logger.error(f"Error getting bot user ID: {e}", exc_info=True)
         return
-
     is_direct_mention = bot_user_id and f"<@{bot_user_id}>" in text_raw
     is_dedicated_channel_or_dm = (channel_id == NETTOOLS_BOT_CHANNEL_ID) or (message.get("channel_type") == 'im')
-
     logger.debug(f"Message received: '{text_raw}' from <@{user_id}> in {channel_id}")
     logger.debug(f"is_direct_mention: {is_direct_mention}")
     logger.debug(f"is_dedicated_channel_or_dm: {is_dedicated_channel_or_dm}")
-
     if not is_dedicated_channel_or_dm and not is_direct_mention:
         logger.debug(f"Message not for bot (neither dedicated channel/DM nor direct mention). Ignoring.")
         return
-
     cleaned_text = re.sub(re.escape(f"<@{bot_user_id}>"), "", text_raw).strip() if is_direct_mention else text_raw.strip()
-
     await general_message_handler_logic(
         text_raw=cleaned_text,
         user_id=user_id,
@@ -317,51 +305,86 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
     logger.debug(f"Cleaned Text for processing: '{text_raw}'")
 
     # --- ON-CALL COMMANDS ---
-    # Updated regex to include 1 month / next 30 days
-    if re.match(r"^(oncall|who is oncall|oncall today|oncall 1 week|oncall next 7 days|oncall 1 month|oncall next 30 days)$", cleaned_text_lower):
-        logger.info("Detected 'oncall' command. Presenting on-call options.")
-        blocks = [
-            {
-                "type": "section",
-                "text": {
-                    "type": "mrkdwn",
-                    "text": f"Hey <@{user_id}>! What on-call information are you looking for?"
-                }
-            },
-            {
-                "type": "actions",
-                "elements": [
-                    {
-                        "type": "button",
-                        "text": {"type": "plain_text", "text": "Today's On-Call", "emoji": True},
-                        "value": "today_oncall",
-                        "action_id": "oncall_today_button"
-                    },
-                    {
-                        "type": "button",
-                        "text": {"type": "plain_text", "text": "Next 7 Days", "emoji": True},
-                        "value": "1_week_oncall",
-                        "action_id": "oncall_1week_button"
-                    },
-                    { # New button for 1-month on-call
-                        "type": "button",
-                        "text": {"type": "plain_text", "text": "Next 30 Days", "emoji": True},
-                        "value": "1_month_oncall",
-                        "action_id": "oncall_1month_button"
+    oncall_match = re.match(r"^(oncall|who is oncall)\s*(\d+)?\s*(days?)?$", cleaned_text_lower)
+    if oncall_match:
+        blocks = []
+        fallback_text = "On-call information"
+        num_days = None
+
+        if oncall_match.group(2): # Check if a number of days was provided
+            try:
+                num_days = int(oncall_match.group(2))
+            except ValueError:
+                num_days = None # Not a valid number
+
+        if num_days is not None:
+            logger.info(f"Detected 'oncall {num_days} days' command. Fetching {num_days} days on-call.")
+            await say_function(text=f"Fetching on-call data for the next {num_days} days, please wait...") # Immediate feedback
+            blocks, fallback_text = await oncall_service.get_oncall_for_days_slack_blocks(user_id, num_days)
+        elif cleaned_text_lower == "oncall today":
+            logger.info("Detected 'oncall today' command. Fetching today's on-call.")
+            await say_function(text="Fetching today's on-call data, please wait...") # Immediate feedback
+            blocks, fallback_text = await oncall_service.get_oncall_today_slack_blocks(user_id)
+        elif cleaned_text_lower in ["oncall 1 week", "oncall next 7 days"]:
+            logger.info("Detected 'oncall 1 week' or 'oncall next 7 days' command. Fetching 7 days on-call.")
+            await say_function(text="Fetching next 7 days on-call data, please wait...") # Immediate feedback
+            blocks, fallback_text = await oncall_service.get_oncall_1week_slack_blocks(user_id)
+        elif cleaned_text_lower in ["oncall 1 month", "oncall next 30 days"]:
+            logger.info("Detected 'oncall 1 month' or 'oncall next 30 days' command. Fetching 30 days on-call.")
+            await say_function(text="Fetching next 30 days on-call data, please wait...") # Immediate feedback
+            blocks, fallback_text = await oncall_service.get_oncall_1month_slack_blocks(user_id)
+        else: # Generic "oncall" or "who is oncall", or unrecognized "oncall X"
+            logger.info("Detected generic 'oncall' command. Presenting on-call options.")
+            blocks = [
+                {
+                    "type": "section",
+                    "text": {
+                        "type": "mrkdwn",
+                        "text": f"Hey <@{user_id}>! What on-call information are you looking for?"
                     }
-                ]
-            }
-        ]
+                },
+                {
+                    "type": "actions",
+                    "elements": [
+                        {
+                            "type": "button",
+                            "text": {"type": "plain_text", "text": "Today's On-Call", "emoji": True},
+                            "value": "today_oncall",
+                            "action_id": "oncall_today_button",
+                            "style": "primary"
+                        },
+                        {
+                            "type": "button",
+                            "text": {"type": "plain_text", "text": "Next 7 Days", "emoji": True},
+                            "value": "1_week_oncall",
+                            "action_id": "oncall_1week_button",
+                            "style": "primary"
+                        },
+                        {
+                            "type": "button",
+                            "text": {"type": "plain_text", "text": "Next 30 Days", "emoji": True},
+                            "value": "1_month_oncall",
+                            "action_id": "oncall_1month_button",
+                            "style": "primary"
+                        }
+                    ]
+                }
+            ]
+            fallback_text = "On-call options"
+
         try:
-            await say_function(blocks=blocks, text="On-call options")
+            # Only send a message if blocks are generated.
+            if blocks:
+                await say_function(blocks=blocks, text=fallback_text)
         except Exception as e:
-            logger.error(f"Error sending on-call options message: {e}", exc_info=True)
+            logger.error(f"Error sending on-call message: {e}", exc_info=True)
             await say_function(channel=channel_id, blocks=[
-                {"type": "section", "text": {"type": "mrkdwn", "text": f"Oops, something went wrong presenting on-call options. Error: {e}"}},
+                {"type": "section", "text": {"type": "mrkdwn", "text": f"Oops, something went wrong fetching on-call information. Error: {e}"}},
                 {"type": "divider"}
             ])
         await say_function(text="", blocks=[{"type": "divider"}]) # Horizontal line for separation
         return
+
 
     # --- TASK LIST COMMANDS ---
     if re.match(r"^(todo|to-do|tasks|task)$", cleaned_text_lower):
@@ -396,7 +419,6 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
     if cleaned_text_lower.startswith("help"):
         match_general_help = re.match(r"^(help)$", cleaned_text_lower)
         match_service_help = re.match(r"^(help)\s+(.+)$", cleaned_text_lower)
-
         if match_general_help:
             logger.info("Received general help command.")
             general_text_block = {
@@ -410,7 +432,6 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                 }
             }
             blocks = [general_text_block]
-
             blocks.append({
                 "type": "section",
                 "text": {
@@ -418,8 +439,7 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                     "text": "*🚀 Tasks:*\n"
                             "• `remind me to <message> at <time>`: Set a personal reminder.\n"
                             "• `remind #<channel> tomorrow at 10 AM to start daily standup`\n"
-                            "• `remind help`: Get more details on reminder commands.\n"
-                            "• `todo` or `tasks`: Manage your personal To-Do list."
+                            "• `remind help`: Get more details on reminder commands."
                 }
             })
             blocks.append({
@@ -440,12 +460,11 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                             "emoji": True
                         },
                         "style": "primary",
-                        "action_id": "open_todo_menu"
+                        "action_id": "open_todo_menu" # This button will now open the To-Do menu in a DM
                     }
                 ]
             })
             blocks.append({"type": "divider"})
-
             blocks.append({
                 "type": "section",
                 "text": {
@@ -469,7 +488,6 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                     }
                 })
             blocks.append({"type": "divider"})
-
             blocks.append({
                 "type": "section",
                 "text": {
@@ -492,7 +510,8 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                             "text": "Today's On-Call",
                             "emoji": True
                         },
-                        "value": "today_oncall"
+                        "value": "today_oncall",
+                        "style": "primary" # Added style
                     },
                     {
                         "type": "button",
@@ -502,7 +521,8 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                             "text": "Next 7 Days On-Call",
                             "emoji": True
                         },
-                        "value": "1_week_oncall"
+                        "value": "1_week_oncall",
+                        "style": "primary" # Added style
                     },
                     { # New button for 30-day on-call in help menu
                         "type": "button",
@@ -512,15 +532,14 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                             "text": "Next 30 Days On-Call",
                             "emoji": True
                         },
-                        "value": "1_month_oncall"
+                        "value": "1_month_oncall",
+                        "style": "primary" # Added style
                     }
                 ]
             })
             blocks.append({"type": "divider"})
-
             blocks.append(admin_reload_message_block)
             blocks.append({"type": "divider"})
-
             blocks.append({
                 "type": "section",
                 "text": {
@@ -528,16 +547,13 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                     "text": "What can I do for you? ✨"
                 }
             })
-
             try:
                 await say_function(text="Nettools Bot Help", blocks=blocks)
             except Exception as e:
                 logger.error(f"Error sending general help message: {e}", exc_info=True)
-
         elif match_service_help:
             service_query = match_service_help.group(2).lower()
             matched_service_key = knowledge_base_service.find_matching_service(service_query)
-
             if matched_service_key:
                 logger.info(f"Received help for service: '{matched_service_key}' (original query: '{service_query}').")
                 blocks, fallback_text = knowledge_base_service.get_service_help_blocks(matched_service_key, user_id=user_id)
@@ -653,6 +669,9 @@ async def handle_oncall_today_button_click(ack, body, respond, client, logger):
     user_id = body["user"]["id"]
     channel_id = body["channel"]["id"]
     logger.info(f"User <@{user_id}> clicked 'Today's On-Call' button.")
+    
+    await respond(text="Fetching on-call data, please wait...") # Immediate feedback
+
     try:
         blocks, fallback_text = await oncall_service.get_oncall_today_slack_blocks(user_id)
         await client.chat_postMessage(
@@ -673,6 +692,9 @@ async def handle_oncall_1week_button_click(ack, body, respond, client, logger):
     user_id = body["user"]["id"]
     channel_id = body["channel"]["id"]
     logger.info(f"User <@{user_id}> clicked 'Next 7 Days On-Call' button.")
+
+    await respond(text="Fetching on-call data, please wait...") # Immediate feedback
+
     try:
         blocks, fallback_text = await oncall_service.get_oncall_1week_slack_blocks(user_id)
         await client.chat_postMessage(
@@ -693,6 +715,9 @@ async def handle_oncall_1month_button_click(ack, body, respond, client, logger):
     user_id = body["user"]["id"]
     channel_id = body["channel"]["id"]
     logger.info(f"User <@{user_id}> clicked 'Next 30 Days On-Call' button.")
+
+    await respond(text="Fetching on-call data, please wait...") # Immediate feedback
+
     try:
         # Call the new function in oncall_service
         blocks, fallback_text = await oncall_service.get_oncall_1month_slack_blocks(user_id)
@@ -707,7 +732,6 @@ async def handle_oncall_1month_button_click(ack, body, respond, client, logger):
         await respond(f"Oops! I couldn't fetch the 1-month on-call information right now. Error: {e}")
     await client.chat_postMessage(channel=channel_id, text="", blocks=[{"type": "divider"}]) # Horizontal line for separation
 
-
 @app.action(re.compile(r"^([a-zA-Z0-9_-]+)_topic_query_button_.*"))
 async def handle_kb_button_click(ack, body, say, logger):
     await ack()
@@ -715,7 +739,6 @@ async def handle_kb_button_click(ack, body, say, logger):
     channel_id = body["channel"]["id"]
     action_id = body["actions"][0]["action_id"]
     selected_query = body["actions"][0]["value"]
-
     match = re.match(r"^([a-zA-Z0-9_-]+)_topic_query_button_.*", action_id)
     if not match:
         logger.error(f"Could not parse service name from action_id: {action_id}")
@@ -725,10 +748,8 @@ async def handle_kb_button_click(ack, body, say, logger):
         ])
         await say(channel=channel_id, text="", blocks=[{"type": "divider"}]) # Horizontal line for separation
         return
-
     service_name = match.group(1)
     logger.info(f"User <@{user_id}> clicked {service_name} button for query: '{selected_query}' in channel {channel_id}")
-
     blocks, fallback_text = knowledge_base_service.process_button_query(
         service_name, selected_query, user_id
     )
@@ -752,9 +773,7 @@ async def handle_service_help_button_click(ack, body, say, logger):
     action_id = body["actions"][0]["action_id"]
     service_key_from_value = body["actions"][0]["value"]
     service_key = service_key_from_value.replace('_', '-')
-
     logger.info(f"User <@{user_id}> clicked service help button for service: '{service_key}' in channel {channel_id}")
-
     blocks, fallback_text = knowledge_base_service.get_service_help_blocks(service_key, user_id)
     blocks.append(admin_reload_message_block)
     blocks.append({"type": "divider"})
@@ -796,7 +815,6 @@ async def handle_quick_reminder_button_click(ack, body, say, logger):
     channel_id = body["channel"]["id"]
     action_id = body["actions"][0]["action_id"]
     logger.info(f"User <@{user_id}> clicked quick reminder button: {action_id}")
-
     time_value = 0
     time_unit_str = ""
     match = re.match(r"^quick_reminder_(\d+)_(\w+)$", action_id)
@@ -831,7 +849,6 @@ async def handle_quick_reminder_button_click(ack, body, say, logger):
         delta = timedelta(hours=time_value)
     elif time_unit_str == "days":
         delta = timedelta(days=time_value)
-
     if delta is None:
         logger.error(f"Final delta calculation failed: delta is None for time_unit_str='{time_unit_str}', time_value='{time_value}' (from action_id: {action_id})")
         await say(channel=channel_id, text=f"Oops, something went wrong trying to open the reminder prompt. Error: {e}")
@@ -902,11 +919,8 @@ async def handle_submit_quick_reminder_message(ack, body, say, logger):
         scheduled_time_timestamp = decoded_payload["time"]
         target_channel_for_reminder = decoded_payload["channel"]
         target_user_for_reminder = decoded_payload["user"]
-
         scheduled_time_bot_tz = datetime.fromtimestamp(scheduled_time_timestamp, tz=pytz.timezone(BOT_TIMEZONE_STR))
-
         logger.info(f"Submitting quick reminder from button for <@{user_id}>: '{reminder_message}' at {scheduled_time_bot_tz} in {target_channel_for_reminder}")
-
         await reminders.set_new_reminder(
             message=reminder_message,
             scheduled_time=scheduled_time_bot_tz,
@@ -921,6 +935,7 @@ async def handle_submit_quick_reminder_message(ack, body, say, logger):
 
 # --- To-Do List Handlers ---
 async def present_todo_menu(client: AsyncWebClient, user_id: str, trigger_id: str = None):
+    # If a trigger_id is provided, try to open as a modal (for slash commands)
     if trigger_id:
         try:
             await client.views_open(
@@ -935,8 +950,10 @@ async def present_todo_menu(client: AsyncWebClient, user_id: str, trigger_id: st
             logger.info(f"Opened To-Do menu modal for user {user_id}")
         except SlackApiError as e:
             logger.error(f"Error opening To-Do menu modal for user {user_id}: {e}")
+            # Fallback to DM if modal fails (e.g., trigger_id expired)
             await post_to_user_dm(client, user_id, TODO_MENU_BLOCKS, "Your To-Do List Menu")
     else:
+        # If no trigger_id, always post to DM (for message events and button clicks)
         await post_to_user_dm(client, user_id, TODO_MENU_BLOCKS, "Your To-Do List Menu")
 
 @app.command("/todo")
@@ -949,6 +966,7 @@ async def handle_todo_slash_command(ack, body, client):
 @app.message("todo|to-do|tasks|task")
 async def handle_todo_message(message, client):
     user_id = message["user"]
+    # Only delete the message if it's NOT a DM to avoid unintended deletions in public channels
     if message.get("channel_type") != 'im':
         try:
             await client.chat_delete(channel=message["channel"], ts=message["ts"])
@@ -961,8 +979,8 @@ async def handle_todo_message(message, client):
 async def handle_open_todo_menu(ack, body, client):
     await ack()
     user_id = body["user"]["id"]
-    trigger_id = body["trigger_id"]
-    await present_todo_menu(client, user_id, trigger_id)
+    # Force the display of the To-Do menu in a DM, similar to typing "todo"
+    await present_todo_menu(client, user_id, None)
 
 # --- ADD TASK MODAL & HANDLER ---
 @app.action("open_add_task_modal")
@@ -996,7 +1014,6 @@ async def submit_add_task_modal(ack, view, client, body):
     await ack()
     user_id = body["user"]["id"]
     raw_task_description = view["state"]["values"]["task_input_block"]["task_description_input"]["value"]
-
     if not raw_task_description or not raw_task_description.strip():
         # Prepend the error message to the TODO_MENU_BLOCKS
         response_blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": "❌ Task description cannot be empty. Please try again."}}]
@@ -1066,7 +1083,6 @@ async def view_all_tasks_in_dm(client: AsyncWebClient, user_id: str):
                 })
         else:
             blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "🎉 No open tasks! You're all caught up."}})
-
         if completed_tasks:
             blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "\n*✅ Completed Tasks:*"}})
             for i, task in enumerate(completed_tasks):
@@ -1077,6 +1093,7 @@ async def view_all_tasks_in_dm(client: AsyncWebClient, user_id: str):
                         "text": f"• ~{task['description']}~"
                     }
                 })
+
     blocks.append({"type": "divider"}) # Add a divider before the menu
     blocks.extend(TODO_MENU_BLOCKS) # Always append the full To-Do menu blocks
     await post_to_user_dm(client, user_id, blocks, "Your To-Do List")
@@ -1087,7 +1104,6 @@ async def open_mark_complete_modal(ack, body, client):
     await ack()
     user_id = body["user"]["id"]
     open_tasks = get_tasks(user_id, completed=False)
-
     if not open_tasks:
         # Prepend the info message to the TODO_MENU_BLOCKS
         response_blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": "✅ You have no open tasks to mark complete!"}}]
@@ -1163,7 +1179,6 @@ async def open_delete_task_modal(ack, body, client):
     await ack()
     user_id = body["user"]["id"]
     all_tasks = get_tasks(user_id, completed=None)
-
     if not all_tasks:
         # Prepend the info message to the TODO_MENU_BLOCKS
         response_blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": "🗑️ You have no tasks to delete!"}}]
@@ -1264,6 +1279,7 @@ async def submit_kb_query_modal(ack, view, client, body):
 async def start_bot():
     """Main function to initialize services and start the Slack app."""
     logger.info("Bot is starting in Socket Mode...")
+
     # Ensure environment variables are set
     if not os.environ.get("SLACK_BOT_TOKEN"):
         logger.error("Error: SLACK_BOT_TOKEN environment variable not set.")
