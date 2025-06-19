@@ -1,4 +1,6 @@
+
 # main.py
+
 import re
 import asyncio
 import json
@@ -23,7 +25,7 @@ from services.task_list import (
 )
 import services.tasks.reminders as reminders
 import services.knowledge_base as knowledge_base_service
-import services.oncall as oncall_service 
+import services.oncall as oncall_service # Make sure oncall.py is renamed to oncall_service.py
 
 # Load environment variables from .env file
 load_dotenv()
@@ -297,7 +299,7 @@ async def general_message_handler(message, say, logger):
         return
 
     cleaned_text = re.sub(re.escape(f"<@{bot_user_id}>"), "", text_raw).strip() if is_direct_mention else text_raw.strip()
-    
+
     await general_message_handler_logic(
         text_raw=cleaned_text,
         user_id=user_id,
@@ -349,6 +351,7 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                 {"type": "section", "text": {"type": "mrkdwn", "text": f"Oops, something went wrong presenting on-call options. Error: {e}"}},
                 {"type": "divider"}
             ])
+        await say_function(text="", blocks=[{"type": "divider"}]) # Horizontal line for separation
         return
 
     # --- TASK LIST COMMANDS ---
@@ -358,6 +361,7 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
             await present_todo_menu(client, user_id)
         else:
             await say_function(channel=channel_id, text="Error: Could not access client for DM. Please try `help`.")
+        await say_function(text="", blocks=[{"type": "divider"}]) # Horizontal line for separation
         return
 
     # --- REMINDER COMMANDS ---
@@ -376,6 +380,7 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                 {"type": "section", "text": {"type": "mrkdwn", "text": f"Oops, something went wrong with the reminder command. Error: {e}"}},
                 {"type": "divider"}
             ])
+        await say_function(text="", blocks=[{"type": "divider"}]) # Horizontal line for separation
         return
 
     # --- HELP COMMANDS ---
@@ -396,14 +401,13 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                 }
             }
             blocks = [general_text_block]
-
             blocks.append({
                 "type": "section",
                 "text": {
                     "type": "mrkdwn",
                     "text": "*🚀 Tasks:*\n"
                             "• `remind me to <message> at <time>`: Set a personal reminder.\n"
-                            "• `remind #<channel> to <message> at <time>`: Set a channel reminder.\n"
+                            "• `remind #<channel> tomorrow at 10 AM to start daily standup`\n"
                             "• `remind help`: Get more details on reminder commands.\n"
                             "• `todo` or `tasks`: Manage your personal To-Do list."
                 }
@@ -503,7 +507,6 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                 await say_function(text="Nettools Bot Help", blocks=blocks)
             except Exception as e:
                 logger.error(f"Error sending general help message: {e}", exc_info=True)
-
         elif match_service_help:
             service_query = match_service_help.group(2).lower()
             matched_service_key = knowledge_base_service.find_matching_service(service_query)
@@ -527,6 +530,7 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                     await say_function(blocks=response_blocks)
                 except Exception as e:
                     logger.error(f"Error sending unknown service help message: {e}", exc_info=True)
+        await say_function(text="", blocks=[{"type": "divider"}]) # Horizontal line for separation
         return
 
     # --- SERVICES COMMAND ---
@@ -558,6 +562,7 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
             await say_function(text="Available Services", blocks=all_blocks)
         except Exception as e:
             logger.error(f"Error sending 'services' command response: {e}", exc_info=True)
+        await say_function(text="", blocks=[{"type": "divider"}]) # Horizontal line for separation
         return
 
     # --- RELOAD DOCS COMMAND ---
@@ -577,6 +582,7 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                 {"type": "divider"}
             ]
             await say_function(blocks=response_blocks)
+        await say_function(text="", blocks=[{"type": "divider"}]) # Horizontal line for separation
         return
 
     # --- KNOWLEDGE BASE QUERY ---
@@ -606,6 +612,8 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                     await say_function(blocks=response_blocks)
                 except Exception as e:
                     logger.error(f"Error sending 'did not understand' message: {e}", exc_info=True)
+        await say_function(text="", blocks=[{"type": "divider"}]) # Horizontal line for separation
+        return
 
 # --- Slack Action Handlers ---
 # On-call button click handlers
@@ -627,6 +635,7 @@ async def handle_oncall_today_button_click(ack, body, respond, client, logger):
     except Exception as e:
         logger.error(f"Failed to handle 'Today's On-Call' button click for user {user_id}: {e}", exc_info=True)
         await respond(f"Oops! I couldn't fetch today's on-call information right now. Error: {e}")
+    await client.chat_postMessage(channel=channel_id, text="", blocks=[{"type": "divider"}]) # Horizontal line for separation
 
 @app.action("oncall_1week_button")
 @app.action("oncall_1week_button_from_help")
@@ -646,6 +655,7 @@ async def handle_oncall_1week_button_click(ack, body, respond, client, logger):
     except Exception as e:
         logger.error(f"Failed to handle 'Next 7 Days On-Call' button click for user {user_id}: {e}", exc_info=True)
         await respond(f"Oops! I couldn't fetch the 1-week on-call information right now. Error: {e}")
+    await client.chat_postMessage(channel=channel_id, text="", blocks=[{"type": "divider"}]) # Horizontal line for separation
 
 @app.action(re.compile(r"^([a-zA-Z0-9_-]+)_topic_query_button_.*"))
 async def handle_kb_button_click(ack, body, say, logger):
@@ -662,7 +672,9 @@ async def handle_kb_button_click(ack, body, say, logger):
             {"type": "section", "text": {"type": "mrkdwn", "text": "Error: Could not determine service for this action."}},
             {"type": "divider"}
         ])
+        await say(channel=channel_id, text="", blocks=[{"type": "divider"}]) # Horizontal line for separation
         return
+
     service_name = match.group(1)
     logger.info(f"User <@{user_id}> clicked {service_name} button for query: '{selected_query}' in channel {channel_id}")
 
@@ -679,6 +691,7 @@ async def handle_kb_button_click(ack, body, say, logger):
             {"type": "section", "text": {"type": "mrkdwn", "text": f"Oops, something went wrong when trying to send the button response. Error: {e}"}},
             {"type": "divider"}
         ])
+    await say(channel=channel_id, text="", blocks=[{"type": "divider"}]) # Horizontal line for separation
 
 @app.action(re.compile(r"^service_help_button_.*"))
 async def handle_service_help_button_click(ack, body, say, logger):
@@ -701,6 +714,7 @@ async def handle_service_help_button_click(ack, body, say, logger):
             {"type": "section", "text": {"type": "mrkdwn", "text": f"Oops, something went wrong when trying to send the service help. Error: {e}"}},
             {"type": "divider"}
         ])
+    await say(channel=channel_id, text="", blocks=[{"type": "divider"}]) # Horizontal line for separation
 
 @app.action("general_remind_help_button")
 async def handle_general_remind_help_button_click(ack, body, say, logger):
@@ -721,6 +735,7 @@ async def handle_general_remind_help_button_click(ack, body, say, logger):
             {"type": "section", "text": {"type": "mrkdwn", "text": f"Oops, something went wrong when trying to get reminder help. Error: {e}"}},
             {"type": "divider"}
         ])
+    await say(channel=channel_id, text="", blocks=[{"type": "divider"}]) # Horizontal line for separation
 
 @app.action(re.compile(r"^quick_reminder_(\d+)_(\w+)$"))
 async def handle_quick_reminder_button_click(ack, body, say, logger):
@@ -747,10 +762,12 @@ async def handle_quick_reminder_button_click(ack, body, say, logger):
         else:
             logger.error(f"Unrecognized unit_raw '{unit_raw}' from action_id: {action_id}")
             await say(channel=channel_id, text=f"Sorry, I couldn't understand the time unit for '{unit_raw}'. Please try again.")
+            await say(channel=channel_id, text="", blocks=[{"type": "divider"}]) # Horizontal line for separation
             return
     else:
         logger.error(f"Action ID '{action_id}' did not match expected quick_reminder_NUM_UNIT pattern.")
         await say(channel=channel_id, text=f"Sorry, there was an unexpected issue with that quick reminder button. Please try again.")
+        await say(channel=channel_id, text="", blocks=[{"type": "divider"}]) # Horizontal line for separation
         return
 
     delta = None
@@ -765,7 +782,8 @@ async def handle_quick_reminder_button_click(ack, body, say, logger):
 
     if delta is None:
         logger.error(f"Final delta calculation failed: delta is None for time_unit_str='{time_unit_str}', time_value='{time_value}' (from action_id: {action_id})")
-        await say(channel=channel_id, text=f"Sorry, I had trouble calculating the time for that quick reminder. Please try again.")
+        await say(channel=channel_id, text=f"Oops, something went wrong trying to open the reminder prompt. Error: {e}")
+        await say(channel=channel_id, text="", blocks=[{"type": "divider"}]) # Horizontal line for separation
         return
 
     current_time_in_bot_tz = datetime.now(pytz.timezone(BOT_TIMEZONE_STR))
@@ -788,7 +806,7 @@ async def handle_quick_reminder_button_click(ack, body, say, logger):
                     "type": "section",
                     "text": {
                         "type": "mrkdwn",
-                        "text": f"What should I remind you about in *{time_value} {time_unit_str.replace('s', '')}{'s' if time_value > 1 else ''}*?"
+                        "text": f"What should I remind you about in *{time_value} {time_unit_str.replace('s', '')}{'s' if time_value > 1 else ''}*"
                     }
                 },
                 {
@@ -819,6 +837,7 @@ async def handle_quick_reminder_button_click(ack, body, say, logger):
     except Exception as e:
         logger.error(f"Error sending ephemeral prompt for quick reminder: {e}", exc_info=True)
         await say(channel=channel_id, text=f"Oops, something went wrong trying to open the reminder prompt. Error: {e}")
+    await say(channel=channel_id, text="", blocks=[{"type": "divider"}]) # Horizontal line for separation
 
 @app.action("submit_quick_reminder_message")
 async def handle_submit_quick_reminder_message(ack, body, say, logger):
@@ -831,7 +850,7 @@ async def handle_submit_quick_reminder_message(ack, body, say, logger):
         scheduled_time_timestamp = decoded_payload["time"]
         target_channel_for_reminder = decoded_payload["channel"]
         target_user_for_reminder = decoded_payload["user"]
-        
+
         scheduled_time_bot_tz = datetime.fromtimestamp(scheduled_time_timestamp, tz=pytz.timezone(BOT_TIMEZONE_STR))
 
         logger.info(f"Submitting quick reminder from button for <@{user_id}>: '{reminder_message}' at {scheduled_time_bot_tz} in {target_channel_for_reminder}")
@@ -846,6 +865,7 @@ async def handle_submit_quick_reminder_message(ack, body, say, logger):
     except Exception as e:
         logger.error(f"Error processing quick reminder message submission: {e}", exc_info=True)
         await say(channel=current_context_channel_id, text=f"Oops, something went wrong when setting your quick reminder. Error: {e}")
+    await say(channel=current_context_channel_id, text="", blocks=[{"type": "divider"}]) # Horizontal line for separation
 
 # --- To-Do List Handlers ---
 async def present_todo_menu(client: AsyncWebClient, user_id: str, trigger_id: str = None):
@@ -923,23 +943,46 @@ async def open_add_task_modal(ack, body, client):
 async def submit_add_task_modal(ack, view, client, body):
     await ack()
     user_id = body["user"]["id"]
-    task_description = view["state"]["values"]["task_input_block"]["task_description_input"]["value"]
+    raw_task_description = view["state"]["values"]["task_input_block"]["task_description_input"]["value"]
 
-    if not task_description or not task_description.strip():
+    if not raw_task_description or not raw_task_description.strip():
+        # Prepend the error message to the TODO_MENU_BLOCKS
+        response_blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": "❌ Task description cannot be empty. Please try again."}}]
+        response_blocks.extend(TODO_MENU_BLOCKS)
         await post_to_user_dm(client, user_id,
-            blocks=[{"type": "section", "text": {"type": "mrkdwn", "text": "❌ Task description cannot be empty. Please try again."}}],
+            blocks=response_blocks,
             text="Task description empty"
         )
         return
 
-    new_task_info = add_task(user_id, task_description)
-    logger.info(f"Task added for user {user_id}: '{task_description}' with ID: {new_task_info['id']}")
+    # Split the input by newlines and process each line as a separate task
+    tasks_to_add = [line.strip() for line in raw_task_description.splitlines() if line.strip()]
+    added_count = 0
+    for description in tasks_to_add:
+        if description: # Ensure that empty lines resulting from splitlines are not added as tasks
+            add_task(user_id, description)
+            logger.info(f"Task added for user {user_id}: '{description}'")
+            added_count += 1
 
-    await post_to_user_dm(client, user_id,
-        blocks=[{"type": "section", "text": {"type": "mrkdwn", "text": f"✅ Task added: *'{task_description}'*"}}],
-        text="Task added successfully"
-    )
-    await view_all_tasks_in_dm(client, user_id)
+    if added_count > 0:
+        confirmation_text = f"✅ Added {added_count} new task(s)."
+        # Prepend the confirmation message to the TODO_MENU_BLOCKS
+        response_blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": confirmation_text}}]
+        response_blocks.extend(TODO_MENU_BLOCKS)
+        await post_to_user_dm(client, user_id,
+            blocks=response_blocks,
+            text=confirmation_text
+        )
+    else:
+        # Prepend the info message to the TODO_MENU_BLOCKS
+        response_blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": "No valid tasks were provided."}}]
+        response_blocks.extend(TODO_MENU_BLOCKS)
+        await post_to_user_dm(client, user_id,
+            blocks=response_blocks,
+            text="No valid tasks provided"
+        )
+    # No longer calling view_all_tasks_in_dm here, as the menu with confirmation is enough.
+    # If the user wants to view all tasks, they can click the button.
 
 # --- VIEW ALL TASKS HANDLER ---
 @app.action("view_all_tasks")
@@ -952,14 +995,15 @@ async def view_all_tasks_in_dm(client: AsyncWebClient, user_id: str):
     """Helper to generate and send all tasks to user's DM."""
     open_tasks = get_tasks(user_id, completed=False)
     completed_tasks = get_tasks(user_id, completed=True)
+
     logger.debug(f"Displaying tasks for user {user_id}. Open: {open_tasks}, Completed: {completed_tasks}")
 
     blocks = []
+
     if not open_tasks and not completed_tasks:
         blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "🥳 You have no tasks yet! Use `✍️ Add New Task` to get started."}})
     else:
         blocks.append({"type": "header", "text": {"type": "plain_text", "text": "Your To-Do List"}})
-
         if open_tasks:
             blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "*📝 Open Tasks:*"}})
             for i, task in enumerate(open_tasks):
@@ -967,7 +1011,7 @@ async def view_all_tasks_in_dm(client: AsyncWebClient, user_id: str):
                     "type": "section",
                     "text": {
                         "type": "mrkdwn",
-                        "text": f"• {task['description']} (ID: `{task['id'][:8]}`)"
+                        "text": f"• {task['description']}"
                     }
                 })
         else:
@@ -980,15 +1024,12 @@ async def view_all_tasks_in_dm(client: AsyncWebClient, user_id: str):
                     "type": "section",
                     "text": {
                         "type": "mrkdwn",
-                        "text": f"• ~{task['description']}~ (ID: `{task['id'][:8]}`)"
+                        "text": f"• ~{task['description']}~"
                     }
                 })
-    # REMOVED: "Back to To-Do Menu" button as per user request.
-    # blocks.append({"type": "actions", "elements": [{
-    #     "type": "button",
-    #     "text": {"type": "plain_text", "text": "⬅️ Back to To-Do Menu", "emoji": True},
-    #     "action_id": "open_todo_menu"
-    # }]})
+    
+    blocks.append({"type": "divider"}) # Add a divider before the menu
+    blocks.extend(TODO_MENU_BLOCKS) # Always append the full To-Do menu blocks
 
     await post_to_user_dm(client, user_id, blocks, "Your To-Do List")
 
@@ -1000,8 +1041,11 @@ async def open_mark_complete_modal(ack, body, client):
     open_tasks = get_tasks(user_id, completed=False)
 
     if not open_tasks:
+        # Prepend the info message to the TODO_MENU_BLOCKS
+        response_blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": "✅ You have no open tasks to mark complete!"}}]
+        response_blocks.extend(TODO_MENU_BLOCKS)
         await post_to_user_dm(client, user_id,
-            blocks=[{"type": "section", "text": {"type": "mrkdwn", "text": "✅ You have no open tasks to mark complete!"}}],
+            blocks=response_blocks,
             text="No open tasks to complete."
         )
         return
@@ -1048,16 +1092,22 @@ async def submit_mark_complete_modal(ack, view, client, body):
     logger.info(f"Attempted to mark task '{selected_task_id}' for user {user_id} as complete. Success: {success}")
 
     if success:
+        # Prepend the confirmation message to the TODO_MENU_BLOCKS
+        response_blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": f"✅ Task marked complete: *'{selected_task_desc}'*"}}]
+        response_blocks.extend(TODO_MENU_BLOCKS)
         await post_to_user_dm(client, user_id,
-            blocks=[{"type": "section", "text": {"type": "mrkdwn", "text": f"✅ Task marked complete: *'{selected_task_desc}'*"}}],
+            blocks=response_blocks,
             text="Task marked complete"
         )
     else:
+        # Prepend the error message to the TODO_MENU_BLOCKS
+        response_blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": "❌ Failed to mark task complete (already complete or not found)."}}]
+        response_blocks.extend(TODO_MENU_BLOCKS)
         await post_to_user_dm(client, user_id,
-            blocks=[{"type": "section", "text": {"type": "mrkdwn", "text": "❌ Failed to mark task complete (already complete or not found)."}}],
+            blocks=response_blocks,
             text="Failed to mark task complete"
         )
-    await view_all_tasks_in_dm(client, user_id)
+    # No longer calling view_all_tasks_in_dm here, as the menu with confirmation is enough.
 
 # --- DELETE TASK MODAL & HANDLER ---
 @app.action("open_delete_task_modal")
@@ -1067,8 +1117,11 @@ async def open_delete_task_modal(ack, body, client):
     all_tasks = get_tasks(user_id, completed=None)
 
     if not all_tasks:
+        # Prepend the info message to the TODO_MENU_BLOCKS
+        response_blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": "🗑️ You have no tasks to delete!"}}]
+        response_blocks.extend(TODO_MENU_BLOCKS)
         await post_to_user_dm(client, user_id,
-            blocks=[{"type": "section", "text": {"type": "mrkdwn", "text": "🗑️ You have no tasks to delete!"}}],
+            blocks=response_blocks,
             text="No tasks to delete."
         )
         return
@@ -1116,16 +1169,22 @@ async def submit_delete_task_modal(ack, view, client, body):
     logger.info(f"Attempted to delete task '{selected_task_id}' for user {user_id}. Success: {success}")
 
     if success:
+        # Prepend the confirmation message to the TODO_MENU_BLOCKS
+        response_blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": f"🗑️ Task deleted: *'{selected_task_desc}'*"}}]
+        response_blocks.extend(TODO_MENU_BLOCKS)
         await post_to_user_dm(client, user_id,
-            blocks=[{"type": "section", "text": {"type": "mrkdwn", "text": f"🗑️ Task deleted: *'{selected_task_desc}'*"}}],
+            blocks=response_blocks,
             text="Task deleted successfully"
         )
     else:
+        # Prepend the error message to the TODO_MENU_BLOCKS
+        response_blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": "❌ Failed to delete task (not found)."}}]
+        response_blocks.extend(TODO_MENU_BLOCKS)
         await post_to_user_dm(client, user_id,
-            blocks=[{"type": "section", "text": {"type": "mrkdwn", "text": "❌ Failed to delete task (not found)."}}],
+            blocks=response_blocks,
             text="Failed to delete task"
         )
-    await view_all_tasks_in_dm(client, user_id)
+    # No longer calling view_all_tasks_in_dm here, as the menu with confirmation is enough.
 
 # --- Reminder Handlers ---
 @app.action("open_reminder_modal")
@@ -1157,7 +1216,6 @@ async def submit_kb_query_modal(ack, view, client, body):
 async def start_bot():
     """Main function to initialize services and start the Slack app."""
     logger.info("Bot is starting in Socket Mode...")
-
     # Ensure environment variables are set
     if not os.environ.get("SLACK_BOT_TOKEN"):
         logger.error("Error: SLACK_BOT_TOKEN environment variable not set.")
