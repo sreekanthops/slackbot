@@ -1,4 +1,3 @@
-
 # main.py
 
 import re
@@ -37,7 +36,6 @@ logger = logging.getLogger(__name__)
 os.environ.setdefault("BOT_TIMEZONE", "Asia/Kolkata")
 BOT_TIMEZONE_STR = os.environ.get("BOT_TIMEZONE", "UTC")
 NETTOOLS_BOT_CHANNEL_ID = os.environ.get("NETTOOLS_BOT_CHANNEL_ID")
-
 logger.info(f"Using BOT_TIMEZONE: '{BOT_TIMEZONE_STR}'")
 logger.info(f"Loaded NETTOOLS_BOT_CHANNEL_ID from .env: '{NETTOOLS_BOT_CHANNEL_ID}'")
 
@@ -70,14 +68,18 @@ async def initialize_all_services(client: AsyncWebClient):
     """
     initialize_task_service(data_dir=DATA_DIR)
     logger.info("Task service initialized.")
+
     reminders.initialize_reminder_system(client)
     logger.info("Reminder system initialized.")
+
     knowledge_base_service.initialize_knowledge_base_system()
     logger.info("Knowledge base service initialized.")
+
     # Correctly initialize oncall_service with the timezone string
     oncall_service.initialize_oncall_service(BOT_TIMEZONE_STR)
     oncall_service.set_slack_client_for_oncall_service(client) # Set the Slack client for oncall service
     logger.info("On-call service initialized.")
+
     logger.info("All modular services initialized.")
 
 # --- Custom Middleware (optional, but good for debugging) ---
@@ -315,7 +317,8 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
     logger.debug(f"Cleaned Text for processing: '{text_raw}'")
 
     # --- ON-CALL COMMANDS ---
-    if re.match(r"^(oncall|who is oncall|oncall today|oncall 1 week|oncall next 7 days)$", cleaned_text_lower):
+    # Updated regex to include 1 month / next 30 days
+    if re.match(r"^(oncall|who is oncall|oncall today|oncall 1 week|oncall next 7 days|oncall 1 month|oncall next 30 days)$", cleaned_text_lower):
         logger.info("Detected 'oncall' command. Presenting on-call options.")
         blocks = [
             {
@@ -339,6 +342,12 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                         "text": {"type": "plain_text", "text": "Next 7 Days", "emoji": True},
                         "value": "1_week_oncall",
                         "action_id": "oncall_1week_button"
+                    },
+                    { # New button for 1-month on-call
+                        "type": "button",
+                        "text": {"type": "plain_text", "text": "Next 30 Days", "emoji": True},
+                        "value": "1_month_oncall",
+                        "action_id": "oncall_1month_button"
                     }
                 ]
             }
@@ -401,6 +410,7 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                 }
             }
             blocks = [general_text_block]
+
             blocks.append({
                 "type": "section",
                 "text": {
@@ -435,6 +445,7 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                 ]
             })
             blocks.append({"type": "divider"})
+
             blocks.append({
                 "type": "section",
                 "text": {
@@ -458,6 +469,7 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                     }
                 })
             blocks.append({"type": "divider"})
+
             blocks.append({
                 "type": "section",
                 "text": {
@@ -465,7 +477,8 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                     "text": "*📞 On-Call Information*\n"
                             "Get the current on-call schedule from PagerDuty:\n"
                             "• `oncall today`: See who's primary on-call today.\n"
-                            "• `oncall next 7 days`: See the full schedule for the next week."
+                            "• `oncall next 7 days`: See the full schedule for the next week.\n"
+                            "• `oncall next 30 days`: See the full schedule for the next month." # Added 30 days help
                 }
             })
             blocks.append({
@@ -490,12 +503,24 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                             "emoji": True
                         },
                         "value": "1_week_oncall"
+                    },
+                    { # New button for 30-day on-call in help menu
+                        "type": "button",
+                        "action_id": "oncall_1month_button_from_help",
+                        "text": {
+                            "type": "plain_text",
+                            "text": "Next 30 Days On-Call",
+                            "emoji": True
+                        },
+                        "value": "1_month_oncall"
                     }
                 ]
             })
             blocks.append({"type": "divider"})
+
             blocks.append(admin_reload_message_block)
             blocks.append({"type": "divider"})
+
             blocks.append({
                 "type": "section",
                 "text": {
@@ -503,13 +528,16 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                     "text": "What can I do for you? ✨"
                 }
             })
+
             try:
                 await say_function(text="Nettools Bot Help", blocks=blocks)
             except Exception as e:
                 logger.error(f"Error sending general help message: {e}", exc_info=True)
+
         elif match_service_help:
             service_query = match_service_help.group(2).lower()
             matched_service_key = knowledge_base_service.find_matching_service(service_query)
+
             if matched_service_key:
                 logger.info(f"Received help for service: '{matched_service_key}' (original query: '{service_query}').")
                 blocks, fallback_text = knowledge_base_service.get_service_help_blocks(matched_service_key, user_id=user_id)
@@ -616,6 +644,7 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
         return
 
 # --- Slack Action Handlers ---
+
 # On-call button click handlers
 @app.action("oncall_today_button")
 @app.action("oncall_today_button_from_help")
@@ -656,6 +685,28 @@ async def handle_oncall_1week_button_click(ack, body, respond, client, logger):
         logger.error(f"Failed to handle 'Next 7 Days On-Call' button click for user {user_id}: {e}", exc_info=True)
         await respond(f"Oops! I couldn't fetch the 1-week on-call information right now. Error: {e}")
     await client.chat_postMessage(channel=channel_id, text="", blocks=[{"type": "divider"}]) # Horizontal line for separation
+
+@app.action("oncall_1month_button") # New action handler for 1-month on-call
+@app.action("oncall_1month_button_from_help")
+async def handle_oncall_1month_button_click(ack, body, respond, client, logger):
+    await ack()
+    user_id = body["user"]["id"]
+    channel_id = body["channel"]["id"]
+    logger.info(f"User <@{user_id}> clicked 'Next 30 Days On-Call' button.")
+    try:
+        # Call the new function in oncall_service
+        blocks, fallback_text = await oncall_service.get_oncall_1month_slack_blocks(user_id)
+        await client.chat_postMessage(
+            channel=channel_id,
+            blocks=blocks,
+            text=fallback_text
+        )
+        logger.info(f"Posted next 30 days on-call schedule to channel {channel_id}.")
+    except Exception as e:
+        logger.error(f"Failed to handle 'Next 30 Days On-Call' button click for user {user_id}: {e}", exc_info=True)
+        await respond(f"Oops! I couldn't fetch the 1-month on-call information right now. Error: {e}")
+    await client.chat_postMessage(channel=channel_id, text="", blocks=[{"type": "divider"}]) # Horizontal line for separation
+
 
 @app.action(re.compile(r"^([a-zA-Z0-9_-]+)_topic_query_button_.*"))
 async def handle_kb_button_click(ack, body, say, logger):
@@ -701,6 +752,7 @@ async def handle_service_help_button_click(ack, body, say, logger):
     action_id = body["actions"][0]["action_id"]
     service_key_from_value = body["actions"][0]["value"]
     service_key = service_key_from_value.replace('_', '-')
+
     logger.info(f"User <@{user_id}> clicked service help button for service: '{service_key}' in channel {channel_id}")
 
     blocks, fallback_text = knowledge_base_service.get_service_help_blocks(service_key, user_id)
@@ -995,11 +1047,9 @@ async def view_all_tasks_in_dm(client: AsyncWebClient, user_id: str):
     """Helper to generate and send all tasks to user's DM."""
     open_tasks = get_tasks(user_id, completed=False)
     completed_tasks = get_tasks(user_id, completed=True)
-
     logger.debug(f"Displaying tasks for user {user_id}. Open: {open_tasks}, Completed: {completed_tasks}")
 
     blocks = []
-
     if not open_tasks and not completed_tasks:
         blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "🥳 You have no tasks yet! Use `✍️ Add New Task` to get started."}})
     else:
@@ -1027,10 +1077,8 @@ async def view_all_tasks_in_dm(client: AsyncWebClient, user_id: str):
                         "text": f"• ~{task['description']}~"
                     }
                 })
-    
     blocks.append({"type": "divider"}) # Add a divider before the menu
     blocks.extend(TODO_MENU_BLOCKS) # Always append the full To-Do menu blocks
-
     await post_to_user_dm(client, user_id, blocks, "Your To-Do List")
 
 # --- MARK COMPLETE MODAL & HANDLER ---
