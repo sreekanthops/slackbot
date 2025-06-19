@@ -1,3 +1,4 @@
+# services/task_list.py
 
 import json
 import os
@@ -68,7 +69,6 @@ def initialize_task_service(data_dir: str = "data", overdue_threshold_days: int 
             logger.error(f"Error reading initial tasks.json content on startup: {e}", exc_info=True)
 
 # --- Internal Helper Functions ---
-
 def _load_tasks() -> Dict[str, List[Dict[str, Any]]]:
     """Loads all tasks from the JSON file."""
     if not _TASKS_FILE_PATH:
@@ -119,7 +119,6 @@ def _save_tasks(tasks: Dict[str, List[Dict[str, Any]]]) -> bool:
         return False
 
 # --- Public Task Management Functions ---
-
 def add_task(user_id: str, description: str) -> Dict[str, Any]:
     """Adds a new task for a user."""
     tasks = _load_tasks()
@@ -163,10 +162,8 @@ def get_overdue_tasks(user_id: str) -> List[Dict[str, Any]]:
     """
     tasks = _load_tasks()
     user_tasks = tasks.get(user_id, [])
-    
     overdue_tasks = []
     current_time = datetime.now()
-    
     for task in user_tasks:
         if not task.get("completed", False): # Only consider incomplete tasks
             created_at_str = task.get("created_at")
@@ -180,7 +177,6 @@ def get_overdue_tasks(user_id: str) -> List[Dict[str, Any]]:
                     logger.warning(f"Task {task.get('id')} has invalid created_at format: {created_at_str}")
             else:
                 logger.warning(f"Task {task.get('id')} is missing created_at timestamp.")
-    
     # Sort overdue tasks by creation time, oldest first
     overdue_tasks.sort(key=lambda t: t.get("created_at", ""))
     logger.debug(f"Overdue tasks for user {user_id}: {overdue_tasks}")
