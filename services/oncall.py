@@ -1,39 +1,61 @@
 # services/oncall.py
 
-import requests
 import os
+import logging
 from datetime import datetime, timedelta
 import pytz
-import logging
+from typing import List, Dict, Any, Optional
 from collections import defaultdict
-import re
-import asyncio # Added for async operations and potential delays if needed for API calls
+import httpx
+import asyncio
+import json
 
 logger = logging.getLogger(__name__)
 
-# --- Configuration for PagerDuty API (These will be set later by initialize_oncall_service) ---
-_PD_API_KEY = None
-_PD_USER_EMAIL = None # This will be used in the 'From' header for PagerDuty API requests
-_PAGERDUTY_API_HEADERS = None
-_LOCAL_TIMEZONE = None # Stores the pytz timezone object configured for the bot
+# --- Configuration for PagerDuty API ---
+_PD_API_KEY: Optional[str] = None
+_PD_USER_EMAIL: Optional[str] = None
+_PAGERDUTY_API_HEADERS: Optional[Dict[str, str]] = None
+_LOCAL_TIMEZONE: Optional[pytz.tzinfo] = None
+ONCALL_UPDATE_CHANNEL_ID = 'C06DYLXN8LV'
+# --- Global Slack client instance ---
+slack_client_for_oncall_service: Optional[Any] = None
 
-# --- Global Slack client instance for lookup within oncall service ---
-# This will be set by main.py using set_slack_client_for_oncall_service()
-slack_client_for_oncall_service = None
-
-# --- PagerDuty User IDs to Query (Customize this list with your PagerDuty User IDs) ---
+# --- PagerDuty User IDs to Query (Customize this list for general on-call display) ---
 TARGET_USER_IDS = [
-    'PHIJZ8M', 'PKE13WP', 'PH4D2GM', 'P9TH8KT', 'PYJRQN2',
+    'PHIJZ8M', 'PKE13WP', 'PH4D3GM', 'P9TH8KT', 'PYJRQN2',
     'PBTJ9SG', 'PHBX7BZ'
     # Add or remove PagerDuty User IDs as needed
 ]
 
+# --- IMPORTANT: REPLACE THESE PLACEHOLDER NAMES AND EMAILS WITH YOUR ACTUAL PAGERDUTY USER DETAILS ---
+# This dictionary directly maps PagerDuty User IDs to their desired display names and email addresses.
+# For example: 'P9TH8KT': {'name': 'Sreekanth Chityala', 'email': 'sreekanth.chityala@ibm.com'}
+HARDCODED_PD_USER_DETAILS = {
+    'PHIJZ8M': {'name': 'Gokilavani Dhanaraj', 'email': 'gokilavani.dhanaraj@ibm.com'},
+    'P9TH8KT': {'name': 'Sreekanth Chityala', 'email': 'sreekanth.chityala@ibm.com'},
+    'PKE13WP': {'name': 'Nikhilesh Kumar', 'email': 'nikhilesh.kumar12@ibm.com'},
+    'PH4D2GM': {'name': 'Pratik Chawda', 'email': 'prchawda@ibm.com'},
+    'PYJRQN2': {'name': 'Sumit Chakrabarti', 'email': 'sumchak1@in.ibm.com'},
+    'PBTJ9SG': {'name': 'Christopher Duesman', 'email': 'Chris.Duesman@ibm.com'},
+    'PHBX7BZ': {'name': 'Silpa Akkina', 'email': 'Silpa.Akkina1@ibm.com'},
+}
+
 PAGERDUTY_BASE_URL = "https://api.pagerduty.com"
-MAX_GAP_FOR_CONSOLIDATION = timedelta(hours=1) # Reduced gap for consolidation for tighter shifts
+MAX_GAP_FOR_CONSOLIDATION = timedelta(hours=1)
+
+# Define a custom timeout for PagerDuty API calls
+PAGERDUTY_API_TIMEOUT = 15.0
+
+# Global cache for PagerDuty schedules and users to avoid repeated API calls
+_CACHED_PD_SCHEDULES: List[Dict[str, Any]] = []
+_LAST_SCHEDULE_FETCH_TIME: Optional[datetime] = None
+# The _CACHED_PD_USERS and _LAST_USER_FETCH_TIME are largely unused for the dropdown now.
+_CACHED_PD_USERS: List[Dict[str, Any]] = []
+_LAST_USER_FETCH_TIME: Optional[datetime] = None
 
 # --- Initialization Functions ---
-
-def initialize_oncall_service(bot_timezone_str: str):
+def initialize_oncall_service(bot_timezone_str: str) -> bool:
     """
     Initializes the on-call service's configuration using environment variables.
     This function MUST be called from main.py AFTER load_dotenv() has run.
@@ -41,8 +63,6 @@ def initialize_oncall_service(bot_timezone_str: str):
     global _PD_API_KEY, _PD_USER_EMAIL, _PAGERDUTY_API_HEADERS, _LOCAL_TIMEZONE
     _PD_API_KEY = os.getenv("PAGERDUTY_API_KEY")
     _PD_USER_EMAIL = os.getenv("PAGERDUTY_USER_EMAIL")
-    logger.info(f"DEBUG_ONCALL_INIT: PAGERDUTY_API_KEY: {'Set' if _PD_API_KEY else 'Not Set'}")
-    logger.info(f"DEBUG_ONCALL_INIT: PAGERDUTY_USER_EMAIL: {'Set' if _PD_USER_EMAIL else 'Not Set'}")
     if not _PD_API_KEY or not _PD_USER_EMAIL:
         logger.critical("Error: PagerDuty API key or email is not set in environment variables. "
                         "On-call service will not function correctly. Please check your .env file.")
@@ -62,7 +82,7 @@ def initialize_oncall_service(bot_timezone_str: str):
     logger.info("On-call service configuration initialized successfully.")
     return True
 
-def set_slack_client_for_oncall_service(client):
+def set_slack_client_for_oncall_service(client: Any):
     """
     Sets the Slack client instance for the on-call service.
     This allows the on-call service to make Slack API calls (e.g., user lookups).
@@ -72,10 +92,92 @@ def set_slack_client_for_oncall_service(client):
     slack_client_for_oncall_service = client
     logger.info("Slack client for on-call service has been set.")
 
-# --- PagerDuty API Interaction Function ---
+# --- PagerDuty API Interaction Functions (retained for other functionalities, not for dropdown) ---
+async def _fetch_and_cache_pagerduty_schedules() -> List[Dict[str, Any]]:
+    """
+    Fetches all PagerDuty schedules and caches them for a short period.
+    """
+    global _CACHED_PD_SCHEDULES, _LAST_SCHEDULE_FETCH_TIME
+    if _CACHED_PD_SCHEDULES and _LAST_SCHEDULE_FETCH_TIME and \
+       (datetime.now() - _LAST_SCHEDULE_FETCH_TIME) < timedelta(hours=1):
+        return _CACHED_PD_SCHEDULES
+    logger.info("Fetching all PagerDuty schedules.")
+    if not _PAGERDUTY_API_HEADERS:
+        logger.error("PagerDuty API headers not configured. Cannot fetch schedules.")
+        return []
+    schedules_data: List[Dict[str, Any]] = []
+    offset = 0
+    more_pages_exist = True
+    try:
+        async with httpx.AsyncClient(headers=_PAGERDUTY_API_HEADERS, timeout=PAGERDUTY_API_TIMEOUT) as client:
+            while more_pages_exist:
+                params = {"limit": 100, "offset": offset}
+                response = await client.get(f"{PAGERDUTY_BASE_URL}/schedules", params=params)
+                response.raise_for_status()
+                json_data = response.json()
+                schedules_data.extend(json_data.get('schedules', []))
+                more_pages_exist = json_data.get('more', False)
+                offset += json_data.get('limit', 100)
+        _CACHED_PD_SCHEDULES = schedules_data
+        _LAST_SCHEDULE_FETCH_TIME = datetime.now()
+        logger.info(f"Successfully fetched {len(schedules_data)} PagerDuty schedules.")
+        return schedules_data
+    except httpx.RequestError as e:
+        logger.error(f"Network or PagerDuty API error during schedule fetch: {e}", exc_info=True)
+        return []
+    except httpx.HTTPStatusError as e:
+        logger.error(f"PagerDuty API responded with error status {e.response.status_code}: {e.response.text}", exc_info=True)
+        return []
+    except Exception as e:
+        logger.error(f"An unexpected error occurred during schedule fetch: {e}", exc_info=True)
+        return []
 
-# Changed to async as it might involve network operations and to align with main.py's async calls
-async def fetch_oncall_schedule_from_pagerduty(user_ids: list, days_in_future: int = 7) -> list | None:
+async def _fetch_and_cache_pagerduty_users(query: Optional[str] = None) -> List[Dict[str, Any]]:
+    """
+    Fetches PagerDuty users and caches them. Can filter by query.
+    (This function is retained for other parts of the bot that might use it,
+    but it's no longer directly used for the dropdown population in open_add_schedule_modal).
+    """
+    global _CACHED_PD_USERS, _LAST_USER_FETCH_TIME
+    if _CACHED_PD_USERS and _LAST_USER_FETCH_TIME and \
+       (datetime.now() - _LAST_USER_FETCH_TIME) < timedelta(hours=1) and not query:
+        return _CACHED_PD_USERS
+    logger.info(f"Fetching all PagerDuty users (query: {query if query else 'None'}).")
+    if not _PAGERDUTY_API_HEADERS:
+        logger.error("PagerDuty API headers not configured. Cannot fetch users.")
+        return []
+    users_data: List[Dict[str, Any]] = []
+    offset = 0
+    more_pages_exist = True
+    try:
+        async with httpx.AsyncClient(headers=_PAGERDUTY_API_HEADERS, timeout=PAGERDUTY_API_TIMEOUT) as client:
+            while more_pages_exist:
+                params = {"limit": 100, "offset": offset}
+                if query:
+                    params["query"] = query
+                response = await client.get(f"{PAGERDUTY_BASE_URL}/users", params=params)
+                response.raise_for_status()
+                json_data = response.json()
+                users_data.extend(json_data.get('users', []))
+                more_pages_exist = json_data.get('more', False)
+                offset += json_data.get('limit', 100)
+        if not query:
+            _CACHED_PD_USERS = users_data
+            _LAST_USER_FETCH_TIME = datetime.now()
+        logger.info(f"Successfully fetched {len(users_data)} PagerDuty users.")
+        return users_data
+    except httpx.RequestError as e:
+        logger.error(f"Network or PagerDuty API error during user fetch: {e}", exc_info=True)
+        return []
+    except httpx.HTTPStatusError as e:
+        logger.error(f"PagerDuty API responded with error status {e.response.status_code}: {e.response.text}", exc_info=True)
+        return []
+    except Exception as e:
+        logger.error(f"An unexpected error occurred during user fetch: {e}", exc_info=True)
+        return []
+
+
+async def fetch_oncall_schedule_from_pagerduty(user_ids: List[str], days_in_future: int = 7) -> Optional[List[Dict[str, Any]]]:
     """
     Fetches the on-call schedule for a list of specific PagerDuty User IDs from the PagerDuty API.
     Handles pagination to retrieve all available shifts within the timeframe.
@@ -84,95 +186,68 @@ async def fetch_oncall_schedule_from_pagerduty(user_ids: list, days_in_future: i
     if not _PD_API_KEY or not _PD_USER_EMAIL or not _PAGERDUTY_API_HEADERS:
         logger.critical("Error: PagerDuty API key, email, or headers are not configured. Call initialize_oncall_service() first.")
         return None
-
     if not user_ids:
         logger.warning("Warning: TARGET_USER_IDS list is empty. No users to query for on-call.")
         return []
-
     now_utc = datetime.now(pytz.utc)
     until_utc = now_utc + timedelta(days=days_in_future)
-
-    params = {
-        "user_ids[]": user_ids,
-        "since": now_utc.isoformat(),
-        "until": until_utc.isoformat(),
-        "include[]": ["schedules", "users"],
-        "limit": 100
-    }
-
-    all_oncalls = []
+    all_oncalls: List[Dict[str, Any]] = []
     offset = 0
     more_pages_exist = True
-
     try:
         user_id_preview = ', '.join(user_ids[:3]) + ('...' if len(user_ids) > 3 else '')
         logger.debug(f"Attempting to fetch on-call schedule for users [{user_id_preview}] from PagerDuty API "
                      f"({now_utc.strftime('%Y-%m-%d %H:%M UTC')} to {until_utc.strftime('%Y-%m-%d %H:%M UTC')})...")
-
-        while more_pages_exist:
-            params['offset'] = offset
-            # Use await for requests.get if you are using an async HTTP client (e.g., aiohttp, httpx)
-            # If you are using synchronous 'requests' library, this function should not be async
-            # or you should run requests.get in a separate thread/process executor.
-            # For simplicity, assuming requests.get is blocking and calling directly,
-            # but in a production async app, you'd want to make this non-blocking.
-            response = requests.get(
-                f"{PAGERDUTY_BASE_URL}/oncalls",
-                headers=_PAGERDUTY_API_HEADERS,
-                params=params
-            )
-            response.raise_for_status()
-
-            json_data = response.json()
-            data = json_data.get("oncalls", [])
-            all_oncalls.extend(data)
-
-            more_pages_exist = json_data.get('more', False)
-            offset += json_data.get('limit', 100)
-
-            if more_pages_exist:
-                logger.debug(f"Fetched {len(data)} shifts, more available. Fetching next page from offset {offset}...")
-
+        async with httpx.AsyncClient(headers=_PAGERDUTY_API_HEADERS, timeout=PAGERDUTY_API_TIMEOUT) as client:
+            while more_pages_exist:
+                params = {
+                    "user_ids[]": user_ids,
+                    "since": now_utc.isoformat(),
+                    "until": until_utc.isoformat(),
+                    "include[]": ["schedules", "users"],
+                    "limit": 100,
+                    "offset": offset
+                }
+                response = await client.get(
+                    f"{PAGERDUTY_BASE_URL}/oncalls",
+                    params=params
+                )
+                response.raise_for_status()
+                json_data = response.json()
+                data = json_data.get("oncalls", [])
+                all_oncalls.extend(data)
+                more_pages_exist = json_data.get('more', False)
+                offset += json_data.get('limit', 100)
+                if more_pages_exist:
+                    logger.debug(f"Fetched {len(data)} shifts, more available. Fetching next page from offset {offset}...")
         logger.debug(f"Successfully fetched a total of {len(all_oncalls)} on-call entries from PagerDuty API.")
         return all_oncalls
-
-    except requests.exceptions.RequestException as e:
-        logger.error(f"Network or PagerDuty API error during fetch: {e}")
-        if hasattr(e, 'response') and e.response is not None:
-            logger.error(f"PagerDuty API responded with status {e.response.status_code}: {e.response.text}")
+    except httpx.RequestError as e:
+        logger.error(f"Network or PagerDuty API error during fetch: {e}", exc_info=True)
+        return None
+    except httpx.HTTPStatusError as e:
+        logger.error(f"PagerDuty API responded with error status {e.response.status_code}: {e.response.text}", exc_info=True)
         return None
     except Exception as e:
         logger.error(f"An unexpected error occurred during schedule fetch: {e}", exc_info=True)
         return None
 
 # --- Data Processing and Consolidation Functions ---
-
-def _consolidate_shifts(shifts: list) -> list:
+def _consolidate_shifts(shifts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
     Consolidates a list of shifts (e.g., primary or backup) for a single user
     into longer, contiguous blocks if they are on the same schedule and within a MAX_GAP.
-    This version specifically aims to consolidate shifts that might represent a continuous
-    period for a person, especially across midnight, if they are on the same schedule
-    and the gap between them is minimal (e.g., 0-60 minutes).
     """
     if not shifts:
         return []
     shifts.sort(key=lambda x: x['start'])
-
-    consolidated = []
-    current_shift = dict(shifts[0]) # Make a copy to avoid modifying original list elements
-
+    consolidated: List[Dict[str, Any]] = []
+    current_shift = dict(shifts[0])
     for i in range(1, len(shifts)):
-        next_shift = dict(shifts[i]) # Make a copy
-        # Check if shifts are on the same schedule (important for consolidation logic)
+        next_shift = dict(shifts[i])
         same_schedule = (current_shift.get('schedule_id') == next_shift.get('schedule_id'))
-
-        # Calculate gap between shifts. PagerDuty shifts can sometimes have tiny gaps or overlaps.
-        # Consider a shift continuous if the next one starts within MAX_GAP_FOR_CONSOLIDATION
-        # of the current one's end, and they are on the same schedule.
         gap = next_shift['start'] - current_shift['end']
-
-        if same_schedule and gap < MAX_GAP_FOR_CONSOLIDATION: # Allow for small gaps/overlaps to consolidate
+        if same_schedule and gap < MAX_GAP_FOR_CONSOLIDATION:
             current_shift['end'] = max(current_shift['end'], next_shift['end'])
         else:
             consolidated.append(current_shift)
@@ -180,7 +255,7 @@ def _consolidate_shifts(shifts: list) -> list:
     consolidated.append(current_shift)
     return consolidated
 
-def process_oncalls_for_display(raw_oncalls: list) -> dict:
+def process_oncalls_for_display(raw_oncalls: List[Dict[str, Any]]) -> Dict[str, Any]:
     """
     Processes raw PagerDuty on-call data, grouping shifts by user,
     categorizing them into primary (Level 1) and backup (Level >1),
@@ -194,48 +269,38 @@ def process_oncalls_for_display(raw_oncalls: list) -> dict:
         'primary_raw': [],
         'backup_raw': []
     })
-
     for shift_index, shift_entry in enumerate(raw_oncalls):
         user_id = shift_entry.get('user', {}).get('id')
         user_summary = shift_entry.get('user', {}).get('summary')
         user_email = shift_entry.get('user', {}).get('email')
-
         if not user_id:
             logger.warning(f"On-call entry at index {shift_index} missing user ID, skipping: {shift_entry}")
             continue
-
         if user_summary and user_data[user_id]['name'] == 'Unknown User':
             user_data[user_id]['name'] = user_summary
         if user_email and user_data[user_id]['email'] is None:
             user_data[user_id]['email'] = user_email
-
         shift_start_str = shift_entry.get('start')
         shift_end_str = shift_entry.get('end')
-
         if not shift_start_str or not shift_end_str:
             logger.debug(f"Skipping on-call entry for {user_summary} (ID: {user_id}, Index: {shift_index}) "
                            f"due to missing start/end time. Full entry: {shift_entry}")
             continue
-
         try:
-            # Ensure proper ISO 8601 parsing with timezone info
             start_utc = datetime.fromisoformat(shift_start_str.replace('Z', '+00:00')).astimezone(pytz.utc)
             end_utc = datetime.fromisoformat(shift_end_str.replace('Z', '+00:00')).astimezone(pytz.utc)
         except ValueError as e:
             logger.debug(f"Skipping on-call entry for {user_summary} (ID: {user_id}, Index: {shift_index}) "
                            f"due to invalid date format '{shift_start_str}' or '{shift_end_str}'. Error: {e}")
             continue
-
         schedule_id = shift_entry.get('schedule', {}).get('id')
         schedule_summary = shift_entry.get('schedule', {}).get('summary', 'Unknown Schedule')
-
         parsed_shift = {
             'start': start_utc,
             'end': end_utc,
             'schedule_id': schedule_id,
             'schedule_summary': schedule_summary
         }
-
         escalation_level = shift_entry.get('escalation_level')
         if escalation_level == 1:
             user_data[user_id]['primary_raw'].append(parsed_shift)
@@ -244,7 +309,6 @@ def process_oncalls_for_display(raw_oncalls: list) -> dict:
         else:
             logger.debug(f"On-call entry for {user_summary} (ID: {user_id}, Index: {shift_index}) "
                            f"has no valid escalation_level (value: {escalation_level}), skipping categorization: {shift_entry}")
-
     processed_users = {}
     for user_id, data in user_data.items():
         if data['primary_raw'] or data['backup_raw']:
@@ -258,34 +322,26 @@ def process_oncalls_for_display(raw_oncalls: list) -> dict:
     return processed_users
 
 # --- Huddle-specific On-Call Lookup ---
-
-async def get_current_oncall_person_for_huddle() -> tuple[str | None, str | None]:
+async def get_current_oncall_person_for_huddle() -> tuple[Optional[str], Optional[str]]:
     if not _PD_API_KEY or not _PD_USER_EMAIL:
         logger.error("PagerDuty API Key or email not configured. Cannot determine on-call for huddle.")
         return None, None
-
     if not TARGET_USER_IDS:
         logger.warning("TARGET_USER_IDS list is empty. Cannot determine on-call for huddle.")
         return None, None
-
     if slack_client_for_oncall_service is None:
         logger.error("Slack client not set in oncall_service. Cannot map PagerDuty user to Slack ID. Call set_slack_client_for_oncall_service().")
         return None, None
-
-    # Made fetch_oncall_schedule_from_pagerduty async, so await it
     raw_oncall_data = await fetch_oncall_schedule_from_pagerduty(TARGET_USER_IDS, days_in_future=1)
-
     if raw_oncall_data is None:
         logger.error("Failed to fetch raw on-call data from PagerDuty for huddle lookup.")
         return None, None
     elif not raw_oncall_data:
         logger.info("No on-call data found for target users for huddle lookup.")
         return None, None
-
     processed_oncalls = process_oncalls_for_display(raw_oncall_data)
     now_utc = datetime.now(pytz.utc)
     sorted_users = sorted(processed_oncalls.items(), key=lambda item: item[1]['name'].lower())
-
     for user_id_key, data in sorted_users:
         for shift in data['primary_shifts']:
             if shift['start'] <= now_utc < shift['end']:
@@ -303,9 +359,7 @@ async def get_current_oncall_person_for_huddle() -> tuple[str | None, str | None
                         logger.error(f"Error looking up Slack ID for primary on-call {data['name']} ({data['email']}): {e}", exc_info=True)
                 else:
                     logger.warning(f"No email found for primary on-call PagerDuty user {data['name']} (PD ID: {user_id_key}). Skipping Slack lookup.")
-
     logger.info("No active primary on-call found or successfully mapped to Slack. Checking for secondary.")
-
     for user_id_key, data in sorted_users:
         for shift in data['backup_shifts']:
             if shift['start'] <= now_utc < shift['end']:
@@ -323,52 +377,39 @@ async def get_current_oncall_person_for_huddle() -> tuple[str | None, str | None
                         logger.error(f"Error looking up Slack ID for secondary on-call {data['name']} ({data['email']}): {e}", exc_info=True)
                 else:
                     logger.warning(f"No email found for secondary on-call PagerDuty user {data['name']} (PD ID: {user_id_key}). Skipping Slack lookup.")
-
     logger.info("No active primary or secondary on-call found or successfully mapped to Slack for huddle initiation.")
     return None, None
 
 # --- Function to Get Today's Specific Shift Times from Consolidated Data (display) ---
-
-def _get_todays_specific_shifts(processed_oncalls: dict, target_date: datetime.date, level: str = "primary_shifts"):
+def _get_todays_specific_shifts(processed_oncalls: Dict[str, Any], target_date: datetime.date, level: str = "primary_shifts") -> Dict[str, List[tuple]]:
     """
     Extracts morning and evening/night shift segments for the given target_date
     from the already processed and consolidated on-call data.
     Ensures that each person appears only once per shift segment (morning, evening/night).
     """
-    daily_segments = {
+    daily_segments: Dict[str, List[tuple]] = {
         "morning_shift": [],  # 6 AM to 6 PM
         "evening_night_shift": [], # 6 PM to 6 AM (next day)
     }
-
     if _LOCAL_TIMEZONE is None:
         logger.error("BOT_TIMEZONE is not initialized in oncall_service. Cannot process shifts for specific times.")
         return daily_segments
-
     morning_start_naive = datetime(target_date.year, target_date.month, target_date.day, 6, 0, 0)
     morning_end_naive = datetime(target_date.year, target_date.month, target_date.day, 18, 0, 0)
-    
-    # For the evening/night shift, we consider it from 6 PM today until 6 AM the next day.
     evening_start_naive = datetime(target_date.year, target_date.month, target_date.day, 18, 0, 0)
     evening_end_naive = datetime(target_date.year, target_date.month, target_date.day + 1, 6, 0, 0)
-
     morning_segment_start = _LOCAL_TIMEZONE.localize(morning_start_naive)
     morning_segment_end = _LOCAL_TIMEZONE.localize(morning_end_naive)
     evening_night_segment_start = _LOCAL_TIMEZONE.localize(evening_start_naive)
     evening_night_segment_end = _LOCAL_TIMEZONE.localize(evening_end_naive)
-
-
     added_to_morning = set()
     added_to_evening_night = set()
-
     for user_id, data in processed_oncalls.items():
         person_name = data['name']
         shifts_to_check = data.get(level, [])
-
         for shift in shifts_to_check:
             shift_start_dt_local = shift['start'].astimezone(_LOCAL_TIMEZONE)
             shift_end_dt_local = shift['end'].astimezone(_LOCAL_TIMEZONE)
-
-            # Check for Morning Shift overlap (6 AM - 6 PM on target_date)
             if (shift_start_dt_local < morning_segment_end and shift_end_dt_local > morning_segment_start):
                 actual_segment_start = max(shift_start_dt_local, morning_segment_start)
                 actual_segment_end = min(shift_end_dt_local, morning_segment_end)
@@ -377,8 +418,6 @@ def _get_todays_specific_shifts(processed_oncalls: dict, target_date: datetime.d
                         (person_name, actual_segment_start.strftime("%I:%M %p"), actual_segment_end.strftime("%I:%M %p"))
                     )
                     added_to_morning.add(person_name)
-
-            # Check for Evening/Night Shift overlap (6 PM on target_date - 6 AM next day)
             if (shift_start_dt_local < evening_night_segment_end and shift_end_dt_local > evening_night_segment_start):
                 actual_segment_start = max(shift_start_dt_local, evening_night_segment_start)
                 actual_segment_end = min(shift_end_dt_local, evening_night_segment_end)
@@ -390,11 +429,9 @@ def _get_todays_specific_shifts(processed_oncalls: dict, target_date: datetime.d
     return daily_segments
 
 # --- Slack Block Generation Functions (for /oncall command) ---
-
-async def get_oncall_today_slack_blocks(user_id: str) -> tuple[list, str]:
-    blocks = []
+async def get_oncall_today_slack_blocks(user_id: str) -> tuple[List[Dict[str, Any]], str]:
+    blocks: List[Dict[str, Any]] = []
     fallback_text = "Couldn't fetch today's on-call information."
-
     if not _PD_API_KEY or not _PD_USER_EMAIL or not _PAGERDUTY_API_HEADERS:
         blocks.append({
             "type": "section",
@@ -404,7 +441,6 @@ async def get_oncall_today_slack_blocks(user_id: str) -> tuple[list, str]:
             }
         })
         return blocks, "PagerDuty API not configured."
-
     if _LOCAL_TIMEZONE is None:
         logger.error("BOT_TIMEZONE is not initialized in oncall_service.")
         blocks.append({
@@ -415,12 +451,8 @@ async def get_oncall_today_slack_blocks(user_id: str) -> tuple[list, str]:
             }
         })
         return blocks, "Bot timezone not initialized."
-
     current_date_for_lookup = datetime.now(_LOCAL_TIMEZONE).date()
-
-    # Await the fetch function
     raw_oncall_data = await fetch_oncall_schedule_from_pagerduty(TARGET_USER_IDS, days_in_future=2)
-
     if raw_oncall_data is None:
         blocks.append({
             "type": "section",
@@ -439,16 +471,12 @@ async def get_oncall_today_slack_blocks(user_id: str) -> tuple[list, str]:
             }
         })
         return blocks, "No on-call shifts found today."
-
     processed_oncalls = process_oncalls_for_display(raw_oncall_data)
     todays_primary_shifts = _get_todays_specific_shifts(processed_oncalls, current_date_for_lookup, level="primary_shifts")
-
     today_formatted = datetime.now(_LOCAL_TIMEZONE).strftime('%Y-%m-%d')
     now_localized_for_tzname = datetime.now(_LOCAL_TIMEZONE)
     timezone_abbr = now_localized_for_tzname.tzname() or 'Unknown Timezone'
-
     fallback_text = f"Today's Primary On-Call Schedule ({today_formatted} {timezone_abbr}):"
-
     blocks.append({
         "type": "header",
         "text": {
@@ -457,8 +485,7 @@ async def get_oncall_today_slack_blocks(user_id: str) -> tuple[list, str]:
             "emoji": True
         }
     })
-
-    async def get_person_display(person_name, all_processed_data):
+    async def get_person_display(person_name: str, all_processed_data: Dict[str, Any]) -> str:
         slack_id = None
         if slack_client_for_oncall_service:
             try:
@@ -471,14 +498,13 @@ async def get_oncall_today_slack_blocks(user_id: str) -> tuple[list, str]:
                 logger.warning(f"Failed to lookup Slack ID for {person_name} (email: {user_email_for_lookup if 'user_email_for_lookup' in locals() else 'N/A'}): {e}")
         return f"<@{slack_id}>" if slack_id else person_name
 
-    morning_text_lines = []
+    morning_text_lines: List[str] = []
     if todays_primary_shifts["morning_shift"]:
         for person, start, end in sorted(todays_primary_shifts["morning_shift"]):
             person_display = await get_person_display(person, processed_oncalls)
             morning_text_lines.append(f"• *{person_display}*: {start} - {end}")
     else:
         morning_text_lines.append("No Level 1 on-call found for this period.")
-
     blocks.append({
         "type": "section",
         "text": {
@@ -486,15 +512,13 @@ async def get_oncall_today_slack_blocks(user_id: str) -> tuple[list, str]:
             "text": "*☀️ Morning Shift (6:00 AM - 6:00 PM):*\n" + "\n".join(morning_text_lines)
         }
     })
-
-    evening_night_text_lines = []
+    evening_night_text_lines: List[str] = []
     if todays_primary_shifts["evening_night_shift"]:
         for person, start, end in sorted(todays_primary_shifts["evening_night_shift"]):
             person_display = await get_person_display(person, processed_oncalls)
             evening_night_text_lines.append(f"• *{person_display}*: {start} - {end}")
     else:
         evening_night_text_lines.append("No Level 1 on-call found for this period.")
-
     blocks.append({
         "type": "section",
         "text": {
@@ -502,112 +526,81 @@ async def get_oncall_today_slack_blocks(user_id: str) -> tuple[list, str]:
             "text": "*🌃 Evening/Night Shift (6:00 PM - 6:00 AM):*\n" + "\n".join(evening_night_text_lines)
         }
     })
-
     return blocks, fallback_text
 
-def _find_active_backup(time_point: datetime, all_processed_oncalls: dict) -> str:
+def _find_active_backup(time_point: datetime, all_processed_oncalls: Dict[str, Any]) -> str:
     """
     Finds the name of a backup person active at a given time_point.
     Returns the name of the first found backup, or "N/A" if none.
     """
     for user_id, data in all_processed_oncalls.items():
         for shift in data['backup_shifts']:
-            # Ensure time_point is timezone-aware for comparison with shift start/end
-            if time_point.tzinfo is None:
-                logger.warning(f"time_point {time_point} is naive. Assuming UTC for backup lookup.")
+            if time_point.tzinfo is None: # Defensive check for timezone awareness
+                logger.warning(f"time_point {time_point} is naive in _find_active_backup. Assuming UTC.")
                 time_point = time_point.replace(tzinfo=pytz.utc)
-
             if shift['start'] <= time_point < shift['end']:
                 return data['name']
     return "N/A"
 
-def _format_oncall_table_for_slack(processed_oncalls: dict, days_to_show: int, current_local_dt: datetime, max_chunk_size: int = 2800) -> list[str]:
+def _format_oncall_table_for_slack(processed_oncalls: Dict[str, Any], days_to_show: int, current_local_dt: datetime, max_chunk_size: int = 2800) -> List[str]:
     """
     Formats the on-call schedule for a given number of days into a list of table-like Markdown strings,
     chunking them to respect Slack's 3000-character limit per block.
-    This version includes a 'Backup' column instead of 'Level' and 'Schedule'.
-    Consolidates shifts for the same person if they are continuous (e.g., across midnight).
     """
     if not processed_oncalls:
         return ["No on-call data available."]
-
     if _LOCAL_TIMEZONE is None:
         logger.error("BOT_TIMEZONE is not initialized in oncall_service. Cannot format on-call table.")
         return ["Error: Bot timezone not initialized for table formatting."]
-
-    all_table_lines = []
-    # Table Header with new columns
+    all_table_lines: List[str] = []
     header = f"{'Date':<12} | {'Time (Local)':<20} | {'Primary Person':<20} | {'Backup':<20}"
-    separator = "-" * (12 + 3 + 20 + 3 + 20 + 3 + 20) # Adjust separator length based on column widths
+    separator = "-" * (12 + 3 + 20 + 3 + 20 + 3 + 20)
     current_chunk_lines = ["```", header, separator]
-    current_chunk_length = len("```") + len(header) + len(separator) + 2 # +2 for newlines
-
-    # Compile all relevant shifts (primary and backup) for easy lookup by time
+    current_chunk_length = len("```") + len(header) + len(separator) + 2
     all_shifts_by_time = defaultdict(list)
     for user_id, data in processed_oncalls.items():
-        # Iterate over consolidated primary shifts
         for shift in data['primary_shifts']:
             all_shifts_by_time['primary'].append({
                 'name': data['name'],
                 'start': shift['start'],
                 'end': shift['end'],
             })
-        # Iterate over consolidated backup shifts
         for shift in data['backup_shifts']:
             all_shifts_by_time['backup'].append({
                 'name': data['name'],
                 'start': shift['start'],
                 'end': shift['end'],
             })
-
-    # Sort shifts by start time
     all_shifts_by_time['primary'].sort(key=lambda x: x['start'])
     all_shifts_by_time['backup'].sort(key=lambda x: x['start'])
 
     for i in range(days_to_show):
         target_date = (current_local_dt + timedelta(days=i)).date()
         date_str = target_date.strftime('%a, %b %d')
-
-        # Create localized datetime objects for the start and end of the current day
-        # using _LOCAL_TIMEZONE, so comparisons with localized shifts are correct.
         day_start_local = _LOCAL_TIMEZONE.localize(datetime(target_date.year, target_date.month, target_date.day, 0, 0, 0))
         day_end_local = _LOCAL_TIMEZONE.localize(datetime(target_date.year, target_date.month, target_date.day, 23, 59, 59, 999999))
 
-
-        # Filter primary shifts relevant for this specific day
-        daily_primary_shifts = []
+        daily_primary_shifts: List[Dict[str, Any]] = []
         for shift in all_shifts_by_time['primary']:
             shift_start_local = shift['start'].astimezone(_LOCAL_TIMEZONE)
             shift_end_local = shift['end'].astimezone(_LOCAL_TIMEZONE)
-
             if (shift_start_local < day_end_local and shift_end_local > day_start_local):
-                # If a shift starts before today but extends into today,
-                # or starts today and ends after today, adjust display times.
                 display_start_local = max(shift_start_local, day_start_local)
                 display_end_local = min(shift_end_local, day_end_local)
-
-                if display_start_local < display_end_local: # Ensure there's actual overlap
+                if display_start_local < display_end_local:
                     daily_primary_shifts.append({
                         'person': shift['name'],
                         'start_time': display_start_local,
                         'end_time': display_end_local,
                     })
-
-        # Sort daily primary shifts by start time
         daily_primary_shifts.sort(key=lambda x: x['start_time'])
 
         if daily_primary_shifts:
-            # We need to re-consolidate here for display purposes to show continuous blocks
-            # for the same person, even if PagerDuty returned them as separate segments.
-            # Example: Person A 6pm-12am, Person A 12am-6am -> show as Person A 6pm-6am
-            consolidated_display_shifts = []
+            consolidated_display_shifts: List[Dict[str, Any]] = []
             if daily_primary_shifts:
-                current_display_shift = {**daily_primary_shifts[0]} # Make a copy
+                current_display_shift = {**daily_primary_shifts[0]}
                 for j in range(1, len(daily_primary_shifts)):
                     next_display_shift = daily_primary_shifts[j]
-                    # Check if the next shift is for the same person and immediately follows
-                    # or overlaps with the current one, within a small tolerance (e.g., 1 minute).
-                    # This is key for consolidating 6pm-12am and 12am-6am if it's the same person.
                     if (current_display_shift['person'] == next_display_shift['person'] and
                         next_display_shift['start_time'] - current_display_shift['end_time'] < timedelta(minutes=1)):
                         current_display_shift['end_time'] = max(current_display_shift['end_time'], next_display_shift['end_time'])
@@ -617,27 +610,21 @@ def _format_oncall_table_for_slack(processed_oncalls: dict, days_to_show: int, c
                 consolidated_display_shifts.append(current_display_shift)
 
             for shift in consolidated_display_shifts:
-                # Find active backup for the middle of this primary shift's display time
                 mid_shift_time = shift['start_time'] + (shift['end_time'] - shift['start_time']) / 2
-                # Pass mid_shift_time in UTC for _find_active_backup
                 backup_person = _find_active_backup(mid_shift_time.astimezone(pytz.utc), processed_oncalls)
-
                 line = (
                     f"{date_str:<12} | "
                     f"{shift['start_time'].strftime('%I:%M %p')} - {shift['end_time'].strftime('%I:%M %p'):<8} | "
                     f"{shift['person']:<20} | "
                     f"{backup_person:<20}"
                 )
-
                 if current_chunk_length + len(line) + 1 + len("```") > max_chunk_size:
                     current_chunk_lines.append("```")
                     all_table_lines.append("\n".join(current_chunk_lines))
                     current_chunk_lines = ["```", header, separator]
                     current_chunk_length = len("```") + len(header) + len(separator) + 2
-
                 current_chunk_lines.append(line)
                 current_chunk_length += len(line) + 1
-
         else:
             line = f"{date_str:<12} | {'No Primary On-Call':<20} | {'':<20} | {'':<20}"
             if current_chunk_length + len(line) + 1 + len("```") > max_chunk_size:
@@ -645,166 +632,23 @@ def _format_oncall_table_for_slack(processed_oncalls: dict, days_to_show: int, c
                 all_table_lines.append("\n".join(current_chunk_lines))
                 current_chunk_lines = ["```", header, separator]
                 current_chunk_length = len("```") + len(header) + len(separator) + 2
-
             current_chunk_lines.append(line)
             current_chunk_length += len(line) + 1
 
-    if len(current_chunk_lines) > 2: # Check if there's content beyond header/separator
+    if len(current_chunk_lines) > 2:
         current_chunk_lines.append("```")
         all_table_lines.append("\n".join(current_chunk_lines))
-
     return all_table_lines
 
-async def get_oncall_1week_slack_blocks(user_id: str) -> tuple[list, str]:
-    blocks = []
-    fallback_text = "Couldn't fetch 1-week on-call schedule."
+async def get_oncall_1week_slack_blocks(user_id: str) -> tuple[List[Dict[str, Any]], str]:
+    return await get_oncall_for_days_slack_blocks(user_id, 7)
 
-    if not _PD_API_KEY or not _PD_USER_EMAIL or not _PAGERDUTY_API_HEADERS:
-        blocks.append({
-            "type": "section",
-            "text": {
-                "type": "mrkdwn",
-                "text": f"🚨 Sorry <@{user_id}>, I can't fetch on-call information. PagerDuty API key or email is not configured. Please contact an administrator."
-            }
-        })
-        return blocks, "PagerDuty API not configured."
+async def get_oncall_1month_slack_blocks(user_id: str) -> tuple[List[Dict[str, Any]], str]:
+    return await get_oncall_for_days_slack_blocks(user_id, 30)
 
-    if _LOCAL_TIMEZONE is None:
-        logger.error("BOT_TIMEZONE is not initialized in oncall_service.")
-        blocks.append({
-            "type": "section",
-            "text": {
-                "type": "mrkdwn",
-                "text": "Error: Bot timezone not initialized. Please check your bot's configuration."
-            }
-        })
-        return blocks, "Bot timezone not initialized."
-
-    # Await the fetch function
-    raw_oncall_data = await fetch_oncall_schedule_from_pagerduty(TARGET_USER_IDS, days_in_future=7)
-
-    if raw_oncall_data is None:
-        blocks.append({
-            "type": "section",
-            "text": {
-                "type": "mrkdwn",
-                "text": f"❌ Apologies <@{user_id}>, I encountered an error fetching data from PagerDuty. Please try again later or check logs."
-            }
-        })
-        return blocks, fallback_text
-    elif not raw_oncall_data:
-        blocks.append({
-            "type": "section",
-            "text": {
-                "type": "mrkdwn",
-                "text": f"🗓️ No on-call shifts found for the configured users in the next 7 days."
-            }
-        })
-        return blocks, "No on-call shifts found for next 7 days."
-
-    processed_oncalls = process_oncalls_for_display(raw_oncall_data)
-    now_localized_for_tzname = datetime.now(_LOCAL_TIMEZONE)
-    timezone_abbr = now_localized_for_tzname.tzname() or 'Unknown Timezone'
-
-    fallback_text = f"Upcoming 7-Day On-Call Schedule ({timezone_abbr}):"
-    blocks.append({
-        "type": "header",
-        "text": {
-            "type": "plain_text",
-            "text": f"🗓️ On-Call Schedule (Next 7 Days - {timezone_abbr})",
-            "emoji": True
-        }
-    })
-
-    oncall_table_chunks = _format_oncall_table_for_slack(processed_oncalls, 7, now_localized_for_tzname)
-    for chunk in oncall_table_chunks:
-        blocks.append({
-            "type": "section",
-            "text": {
-                "type": "mrkdwn",
-                "text": chunk
-            }
-        })
-    return blocks, fallback_text
-
-async def get_oncall_1month_slack_blocks(user_id: str) -> tuple[list, str]:
-    blocks = []
-    fallback_text = "Couldn't fetch 1-month on-call schedule."
-
-    if not _PD_API_KEY or not _PD_USER_EMAIL or not _PAGERDUTY_API_HEADERS:
-        blocks.append({
-            "type": "section",
-            "text": {
-                "type": "mrkdwn",
-                "text": f"🚨 Sorry <@{user_id}>, I can't fetch on-call information. PagerDuty API key or email is not configured. Please contact an administrator."
-            }
-        })
-        return blocks, "PagerDuty API not configured."
-
-    if _LOCAL_TIMEZONE is None:
-        logger.error("BOT_TIMEZONE is not initialized in oncall_service.")
-        blocks.append({
-            "type": "section",
-            "text": {
-                "type": "mrkdwn",
-                "text": "Error: Bot timezone not initialized. Please check your bot's configuration."
-            }
-        })
-        return blocks, "Bot timezone not initialized."
-
-    # Await the fetch function
-    raw_oncall_data = await fetch_oncall_schedule_from_pagerduty(TARGET_USER_IDS, days_in_future=30)
-
-    if raw_oncall_data is None:
-        blocks.append({
-            "type": "section",
-            "text": {
-                "type": "mrkdwn",
-                "text": f"❌ Apologies <@{user_id}>, I encountered an error fetching data from PagerDuty. Please try again later or check logs."
-            }
-        })
-        return blocks, fallback_text
-    elif not raw_oncall_data:
-        blocks.append({
-            "type": "section",
-            "text": {
-                "type": "mrkdwn",
-                "text": f"🗓️ No on-call shifts found for the configured users in the next 30 days."
-            }
-        })
-        return blocks, "No on-call shifts found for next 30 days."
-
-    processed_oncalls = process_oncalls_for_display(raw_oncall_data)
-    now_localized_for_tzname = datetime.now(_LOCAL_TIMEZONE)
-    timezone_abbr = now_localized_for_tzname.tzname() or 'Unknown Timezone'
-
-    fallback_text = f"Upcoming 30-Day On-Call Schedule ({timezone_abbr}):"
-    blocks.append({
-        "type": "header",
-        "text": {
-            "type": "plain_text",
-            "text": f"🗓️ On-Call Schedule (Next 30 Days - {timezone_abbr})",
-            "emoji": True
-        }
-    })
-
-    oncall_table_chunks = _format_oncall_table_for_slack(processed_oncalls, 30, now_localized_for_tzname)
-    for chunk in oncall_table_chunks:
-        blocks.append({
-            "type": "section",
-            "text": {
-                "type": "mrkdwn",
-                "text": chunk
-            }
-        })
-    return blocks, fallback_text
-
-
-# NEW FUNCTION: Handles arbitrary number of days
-async def get_oncall_for_days_slack_blocks(user_id: str, num_days: int) -> tuple[list, str]:
-    blocks = []
+async def get_oncall_for_days_slack_blocks(user_id: str, num_days: int) -> tuple[List[Dict[str, Any]], str]:
+    blocks: List[Dict[str, Any]] = []
     fallback_text = f"Couldn't fetch {num_days}-day on-call schedule."
-
     if not _PD_API_KEY or not _PD_USER_EMAIL or not _PAGERDUTY_API_HEADERS:
         blocks.append({
             "type": "section",
@@ -814,7 +658,6 @@ async def get_oncall_for_days_slack_blocks(user_id: str, num_days: int) -> tuple
             }
         })
         return blocks, "PagerDuty API not configured."
-
     if _LOCAL_TIMEZONE is None:
         logger.error("BOT_TIMEZONE is not initialized in oncall_service.")
         blocks.append({
@@ -825,22 +668,16 @@ async def get_oncall_for_days_slack_blocks(user_id: str, num_days: int) -> tuple
             }
         })
         return blocks, "Bot timezone not initialized."
-    
     if num_days <= 0:
         blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "Please provide a positive number of days for the on-call schedule."}})
         fallback_text = "Invalid number of days."
         return blocks, fallback_text
-    
-    MAX_ALLOWED_DAYS = 90 # Prevent excessively large requests
+    MAX_ALLOWED_DAYS = 90
     if num_days > MAX_ALLOWED_DAYS:
         blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": f"I can only fetch schedules for up to {MAX_ALLOWED_DAYS} days at a time. Please specify a smaller range."}})
         fallback_text = f"Too many days requested. Max {MAX_ALLOWED_DAYS}."
         return blocks, fallback_text
-
-
-    # Await the fetch function with the dynamic num_days
     raw_oncall_data = await fetch_oncall_schedule_from_pagerduty(TARGET_USER_IDS, days_in_future=num_days)
-
     if raw_oncall_data is None:
         blocks.append({
             "type": "section",
@@ -859,11 +696,9 @@ async def get_oncall_for_days_slack_blocks(user_id: str, num_days: int) -> tuple
             }
         })
         return blocks, f"No on-call shifts found for next {num_days} day(s)."
-
     processed_oncalls = process_oncalls_for_display(raw_oncall_data)
     now_localized_for_tzname = datetime.now(_LOCAL_TIMEZONE)
     timezone_abbr = now_localized_for_tzname.tzname() or 'Unknown Timezone'
-
     fallback_text = f"Upcoming {num_days}-Day On-Call Schedule ({timezone_abbr}):"
     blocks.append({
         "type": "header",
@@ -873,7 +708,6 @@ async def get_oncall_for_days_slack_blocks(user_id: str, num_days: int) -> tuple
             "emoji": True
         }
     })
-
     oncall_table_chunks = _format_oncall_table_for_slack(processed_oncalls, num_days, now_localized_for_tzname)
     for chunk in oncall_table_chunks:
         blocks.append({
@@ -884,3 +718,330 @@ async def get_oncall_for_days_slack_blocks(user_id: str, num_days: int) -> tuple
             }
         })
     return blocks, fallback_text
+
+# --- NEW PagerDuty Schedule Management Functions ---
+async def create_pagerduty_override(schedule_id: str, user_id_pd: str, start_dt_utc: datetime, end_dt_utc: datetime) -> Dict[str, Any]:
+    """
+    Makes an API call to PagerDuty to create a new schedule override.
+    Returns the JSON response from PagerDuty.
+    """
+    if not _PAGERDUTY_API_HEADERS:
+        raise ValueError("PagerDuty API headers not configured.")
+    payload = {
+        "override": {
+            "start": start_dt_utc.isoformat().replace('+00:00', 'Z'),
+            "end": end_dt_utc.isoformat().replace('+00:00', 'Z'),
+            "user": {"id": user_id_pd, "type": "user"}
+        }
+    }
+    logger.info(f"Creating PagerDuty override for user {user_id_pd} on schedule {schedule_id} from {start_dt_utc} to {end_dt_utc}")
+    try:
+        async with httpx.AsyncClient(headers=_PAGERDUTY_API_HEADERS, timeout=PAGERDUTY_API_TIMEOUT) as client:
+            response = await client.post(
+                f"{PAGERDUTY_BASE_URL}/schedules/{schedule_id}/overrides",
+                json=payload
+            )
+            response.raise_for_status() # Raise an exception for 4xx or 5xx responses
+            return response.json()
+    except httpx.RequestError as e:
+        logger.error(f"Network or PagerDuty API error during override creation: {e}", exc_info=True)
+        raise ValueError(f"Network or API error: {e}")
+    except httpx.HTTPStatusError as e:
+        logger.error(f"PagerDuty API responded with error status {e.response.status_code}: {e.response.text}", exc_info=True)
+        raise ValueError(f"PagerDuty API error ({e.response.status_code}): {e.response.text}")
+    except Exception as e:
+        logger.error(f"An unexpected error occurred during override creation: {e}", exc_info=True)
+        raise ValueError(f"An unexpected error occurred: {e}")
+
+# --- New Slack Modal Open Function ---
+async def open_add_schedule_modal(client: Any, trigger_id: str):
+    # 1. Open an empty/loading modal IMMEDIATELY to consume trigger_id
+    initial_modal_view = {
+        "type": "modal",
+        "callback_id": "submit_pagerduty_schedule_modal",
+        "title": {"type": "plain_text", "text": "Loading On-Call Form..."},
+        "blocks": [
+            {"type": "section", "text": {"type": "mrkdwn", "text": "Please wait while I fetch data from PagerDuty..."}}
+        ]
+    }
+    try:
+        response = await client.views_open(trigger_id=trigger_id, view=initial_modal_view)
+        if not response["ok"]:
+            logger.error(f"Failed to open initial modal: {response.get('error', 'Unknown error')}")
+            # Send ephemeral message if initial modal fails (trigger_id likely expired)
+            await client.chat_postEphemeral(
+                # Attempt to parse channel/user from trigger_id for ephemeral message
+                channel=trigger_id.split('.')[0] if '.' in trigger_id else None,
+                user=trigger_id.split('.')[1] if '.' in trigger_id else None,
+                text="❌ Sorry, I couldn't open the form. The request might have timed out. Please try again immediately."
+            )
+            return
+        view_id = response["view"]["id"] # Get the view_id of the opened modal
+
+        # --- Generate user options from HARDCODED_PD_USER_DETAILS ---
+        dynamic_user_options = []
+        # First, add users from TARGET_USER_IDS using HARDCODED_PD_USER_DETAILS
+        for user_id_val in TARGET_USER_IDS:
+            user_detail = HARDCODED_PD_USER_DETAILS.get(user_id_val)
+            if user_detail:
+                option_text = f"{user_detail['name']} ({user_detail['email']})"
+                dynamic_user_options.append({
+                    "text": {"type": "plain_text", "text": option_text},
+                    "value": user_id_val
+                })
+            else:
+                logger.warning(f"User ID '{user_id_val}' from TARGET_USER_IDS not found in HARDCODED_PD_USER_DETAILS.")
+
+        # Optionally, add other users from HARDCODED_PD_USER_DETAILS not in TARGET_USER_IDS (e.g., specific test users)
+        for user_id_val, user_detail in HARDCODED_PD_USER_DETAILS.items():
+            if user_id_val not in TARGET_USER_IDS: # Check if it's already added from TARGET_USER_IDS
+                # Check if it's already added as a value
+                if user_id_val not in [opt['value'] for opt in dynamic_user_options]:
+                    option_text = f"{user_detail['name']} ({user_detail['email']})"
+                    dynamic_user_options.append({
+                        "text": {"type": "plain_text", "text": option_text},
+                        "value": user_id_val
+                    })
+
+
+        # Sort the options alphabetically by text for better UX
+        dynamic_user_options.sort(key=lambda x: x['text']['text'])
+
+        # Define your hardcoded schedule options here (remains unchanged for now)
+        hardcoded_schedule_options = [
+            {
+                "text": {"type": "plain_text", "text": "[TH-TBK] UNIX Incident L4 On-Call Schedule"},
+                "value": "PQOVX5L"
+            },
+        ]
+
+        # 2. Construct the full modal content
+        full_modal_blocks = [
+            {"type": "section", "text": {"type": "mrkdwn", "text": "Fill in the details for the new on-call entry (as an override)."}, "block_id": "intro_section"},
+            {"type": "divider", "block_id": "divider_1"},
+            {
+                "type": "input",
+                "block_id": "pd_schedule_block",
+                "label": {"type": "plain_text", "text": "Select PagerDuty Schedule"},
+                "element": {
+                    "type": "static_select",
+                    "action_id": "schedule_select_action",
+                    "placeholder": {"type": "plain_text", "text": "Choose a schedule"},
+                    "options": hardcoded_schedule_options
+                }
+            },
+            {
+                "type": "input",
+                "block_id": "pd_user_block",
+                "label": {"type": "plain_text", "text": "Select User"},
+                "element": {
+                    "type": "static_select",
+                    "action_id": "user_select_action",
+                    "placeholder": {"type": "plain_text", "text": "Select a user"},
+                    "options": dynamic_user_options # <--- NOW USING DYNAMICALLY GENERATED OPTIONS FROM HARDCODED_PD_USER_DETAILS
+                }
+            },
+            {
+                "type": "input",
+                "block_id": "start_date_block",
+                "label": {"type": "plain_text", "text": "Start Date"},
+                "element": {"type": "datepicker", "action_id": "start_date_action", "initial_date": datetime.now().strftime('%Y-%m-%d')}
+            },
+            {
+                "type": "input",
+                "block_id": "start_time_block",
+                "label": {"type": "plain_text", "text": "Start Time (HH:MM)"},
+                "element": {"type": "plain_text_input", "action_id": "start_time_action", "placeholder": {"type": "plain_text", "text": "e.g., 09:00"}}
+            },
+            {
+                "type": "input",
+                "block_id": "end_date_block",
+                "label": {"type": "plain_text", "text": "End Date"},
+                "element": {"type": "datepicker", "action_id": "end_date_action", "initial_date": (datetime.now() + timedelta(days=1)).strftime('%Y-%m-%d')}
+            },
+            {
+                "type": "input",
+                "block_id": "end_time_block",
+                "label": {"type": "plain_text", "text": "End Time (HH:MM)"},
+                "element": {"type": "plain_text_input", "action_id": "end_time_action", "placeholder": {"type": "plain_text", "text": "e.g., 17:00"}}
+            }
+        ]
+        # 4. Update the opened modal with the full content
+        await client.views_update(
+            view_id=view_id,
+            view={
+                "type": "modal",
+                "callback_id": "submit_pagerduty_schedule_modal",
+                "title": {"type": "plain_text", "text": "Add On-Call Schedule"},
+                "blocks": full_modal_blocks,
+                "submit": {"type": "plain_text", "text": "Add Entry"}
+            }
+        )
+        logger.info(f"Updated Add On-Call Schedule modal for {trigger_id}")
+    except Exception as e:
+        logger.error(f"Error in open_add_schedule_modal during initial open or update: {e}", exc_info=True)
+        if slack_client_for_oncall_service and trigger_id:
+             parts = trigger_id.split('.')
+             if len(parts) >= 2:
+                channel_id_ephemeral = parts[0]
+                user_id_ephemeral = parts[1]
+                await slack_client_for_oncall_service.chat_postEphemeral(
+                    channel=channel_id_ephemeral,
+                    user=user_id_ephemeral,
+                    text=f"❌ Sorry, I encountered an error setting up the on-call form. Error: {e}. Please try again."
+                )
+
+# --- New Slack Modal Submission Handler ---
+async def handle_schedule_submission(client: Any, user_id: str, view: Dict[str, Any]):
+    logger.debug(f"Received view payload for schedule submission from user {user_id}:\n{json.dumps(view, indent=2)}")
+    try:
+        state_values = view.get('state', {}).get('values', {})
+        schedule_id = state_values.get('pd_schedule_block', {}).get('schedule_select_action', {}).get('selected_option', {}).get('value')
+        user_id_pd = state_values.get('pd_user_block', {}).get('user_select_action', {}).get('selected_option', {}).get('value')
+        start_date_str = state_values.get('start_date_block', {}).get('start_date_action', {}).get('selected_date')
+        start_time_str = state_values.get('start_time_block', {}).get('start_time_action', {}).get('value')
+        end_date_str = state_values.get('end_date_block', {}).get('end_date_action', {}).get('selected_date')
+        end_time_str = state_values.get('end_time_block', {}).get('end_time_action', {}).get('value')
+
+        if not all([schedule_id, user_id_pd, start_date_str, start_time_str, end_date_str, end_time_str]):
+            logger.error(f"Missing one or more required fields in schedule submission for user {user_id}. "
+                         f"Schedule ID: {schedule_id}, User ID PD: {user_id_pd}, "
+                         f"Start Date: {start_date_str}, Start Time: {start_time_str}, "
+                         f"End Date: {end_date_str}, End Time: {end_time_str}")
+            await client.chat_postEphemeral(channel=user_id, user=user_id, text="❌ Please fill in all required fields (schedule, user, start/end dates/times).")
+            return
+
+        time_format = "%H:%M"
+        try:
+            datetime.strptime(start_time_str, time_format)
+            datetime.strptime(end_time_str, time_format)
+        except ValueError:
+            await client.chat_postEphemeral(channel=user_id, user=user_id, text="❌ Invalid time format. Please use HH:MM (e.g., 09:00).")
+            return
+
+        start_dt_local_naive = datetime.strptime(f"{start_date_str} {start_time_str}", "%Y-%m-%d %H:%M")
+        end_dt_local_naive = datetime.strptime(f"{end_date_str} {end_time_str}", "%Y-%m-%d %H:%M")
+
+        if _LOCAL_TIMEZONE is None:
+            await client.chat_postEphemeral(channel=user_id, user=user_id, text="❌ Bot timezone not initialized for date/time conversion.")
+            return
+
+        start_dt_utc = _LOCAL_TIMEZONE.localize(start_dt_local_naive).astimezone(pytz.utc)
+        end_dt_utc = _LOCAL_TIMEZONE.localize(end_dt_local_naive).astimezone(pytz.utc)
+
+        if end_dt_utc <= start_dt_utc:
+            await client.chat_postEphemeral(channel=user_id, user=user_id, text="❌ End time must be after start time.")
+            return
+
+        if schedule_id == "no_schedules":
+            await client.chat_postEphemeral(channel=user_id, user=user_id, text="❌ No PagerDuty schedules available. Please ensure your PagerDuty API is configured and has schedules.")
+            return
+
+        await create_pagerduty_override(schedule_id, user_id_pd, start_dt_utc, end_dt_utc)
+
+        selected_schedule_text = state_values.get('pd_schedule_block', {}).get('schedule_select_action', {}).get('selected_option', {}).get('text', {}).get('text', 'Unknown Schedule')
+        
+        # Determine the user's display name and email for the message
+        selected_user_display_name = "Unknown User"
+        user_details_from_hardcoded = HARDCODED_PD_USER_DETAILS.get(user_id_pd)
+        if user_details_from_hardcoded:
+            selected_user_display_name = f"{user_details_from_hardcoded.get('name', 'Unknown Name')} ({user_details_from_hardcoded.get('email', 'No email available')})"
+        else:
+            # Fallback if the user_id_pd wasn't found in HARDCODED_PD_USER_DETAILS
+            # (e.g., if you switch back to fetching dynamically and cache misses, or for new IDs)
+            selected_user_display_name = f"User ID: {user_id_pd}"
+
+
+        confirmation_message = (
+            f"✅ Successfully created on-call override:\n"
+            f"• *User:* {selected_user_display_name}\n"
+            f"• *Schedule:* {selected_schedule_text}\n"
+            f"• *Period (Local Time):* {start_dt_local_naive.strftime('%Y-%m-%d %H:%M')} {_LOCAL_TIMEZONE.tzname(start_dt_local_naive)} to {end_dt_local_naive.strftime('%Y-%m-%d %H:%M')} {_LOCAL_TIMEZONE.tzname(end_dt_local_naive)}"
+        )
+        await client.chat_postEphemeral(channel=user_id, user=user_id, text=confirmation_message)
+
+        # Send update message to the designated channel
+        update_message_for_channel = (
+            f"🗓️ *New PagerDuty On-Call Override Created!* 🗓️\n"
+            f"• *User:* {selected_user_display_name}\n"
+            f"• *Schedule:* {selected_schedule_text}\n"
+            f"• *Period (UTC):* {start_dt_utc.strftime('%Y-%m-%d %H:%M UTC')} to {end_dt_utc.strftime('%Y-%m-%d %H:%M UTC')}"
+        )
+        await send_schedule_update_message(ONCALL_UPDATE_CHANNEL_ID, update_message_for_channel)
+
+    except Exception as e:
+        logger.error(f"An error occurred during schedule submission for user {user_id}: {e}", exc_info=True)
+        await client.chat_postEphemeral(channel=user_id, user=user_id, text=f"❌ Failed to add on-call entry. An unexpected error occurred: {e}. Please check bot logs for more details.")
+
+# --- Slack Options Load Handler (for external_select menus) ---
+# These functions are no longer directly used by open_add_schedule_modal for the user dropdown
+# but are kept in case they are used elsewhere or if you switch back to external_select.
+async def search_pagerduty_users_for_slack_options(query: str) -> List[Dict[str, Any]]:
+    """
+    Searches PagerDuty users based on query and formats them for Slack external_select options.
+    """
+    logger.info(f"Searching PagerDuty users for query: '{query}'")
+    if not _PAGERDUTY_API_HEADERS:
+        logger.error("PagerDuty API headers not configured. Cannot search users.")
+        return []
+    pd_users = await _fetch_and_cache_pagerduty_users(query=query) # This will still make API calls
+    options: List[Dict[str, Any]] = []
+    for user in pd_users:
+        option_text = f"{user.get('name', 'N/A')} ({user.get('email', 'N/A')})"
+        option_value = user.get('id', 'no_id')
+        if not option_value or option_value == 'no_id':
+            logger.warning(f"Skipping user option due to invalid/missing PagerDuty ID for user: {user.get('name', 'N/A')}")
+            continue
+        options.append({
+            "text": {"type": "plain_text", "text": option_text},
+            "value": option_value
+        })
+    if len(options) > 100:
+        options = options[:100]
+    logger.debug(f"Found {len(options)} options for query '{query}'")
+    logger.debug(f"Options sent to Slack for query '{query}': {json.dumps(options, indent=2)}")
+    return options
+
+async def search_pagerduty_schedules_for_slack_options(query: str) -> List[Dict[str, Any]]:
+    """
+    Searches PagerDuty schedules based on query and formats them for Slack external_select options.
+    """
+    logger.info(f"Searching PagerDuty schedules for query: '{query}'")
+    if not _PAGERDUTY_API_HEADERS:
+        logger.error("PagerDuty API headers not configured. Cannot search schedules.")
+        return []
+    all_schedules = await _fetch_and_cache_pagerduty_schedules()
+    options: List[Dict[str, Any]] = []
+    normalized_query = query.strip().lower()
+    for schedule in all_schedules:
+        schedule_name = schedule.get('name')
+        if schedule_name:
+            normalized_schedule_name = schedule_name.strip().lower()
+            if normalized_query in normalized_schedule_name:
+                options.append({
+                    "text": {"type": "plain_text", "text": schedule_name},
+                    "value": schedule.get('id', 'no_id')
+                })
+    if len(options) > 100:
+        options = options[:100]
+    logger.debug(f"Found {len(options)} options for query '{query}')")
+    return options
+
+async def send_schedule_update_message(channel: str, message: str):
+    """
+    Sends a Slack message to the specified channel.
+    """
+    if slack_client_for_oncall_service is None:
+        logger.error("Slack client not set in oncall_service. Cannot send schedule update message.")
+        return
+    try:
+        response = await slack_client_for_oncall_service.chat_postMessage(
+            channel=channel,
+            text=message
+        )
+        if response["ok"]:
+            logger.info(f"Successfully sent schedule update message to channel {channel}")
+        else:
+            logger.error(f"Failed to send schedule update message to channel {channel}: {response.get('error')}")
+    except Exception as e:
+        logger.error(f"Error sending schedule update message to channel {channel}: {e}", exc_info=True)
