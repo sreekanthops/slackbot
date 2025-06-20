@@ -817,8 +817,12 @@ async def open_add_schedule_modal(client: Any, trigger_id: str):
         # Define your hardcoded schedule options here (remains unchanged for now)
         hardcoded_schedule_options = [
             {
-                "text": {"type": "plain_text", "text": "[TH-TBK] UNIX Incident L4 On-Call Schedule"},
+                "text": {"type": "plain_text", "text": "SRE On-Call Schedule"},
                 "value": "PQOVX5L"
+            },
+            {
+                "text": {"type": "plain_text", "text": "SRE Back Up On-Call Schedule"},
+                "value": "PH21OXA"
             },
         ]
 
