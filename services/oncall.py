@@ -17,7 +17,7 @@ _PD_API_KEY: Optional[str] = None
 _PD_USER_EMAIL: Optional[str] = None
 _PAGERDUTY_API_HEADERS: Optional[Dict[str, str]] = None
 _LOCAL_TIMEZONE: Optional[pytz.tzinfo] = None
-ONCALL_UPDATE_CHANNEL_ID = 'C06DYLXN8LV'
+
 # --- Global Slack client instance ---
 slack_client_for_oncall_service: Optional[Any] = None
 
@@ -28,18 +28,21 @@ TARGET_USER_IDS = [
     # Add or remove PagerDuty User IDs as needed
 ]
 
-# --- IMPORTANT: REPLACE THESE PLACEHOLDER NAMES AND EMAILS WITH YOUR ACTUAL PAGERDUTY USER DETAILS ---
-# This dictionary directly maps PagerDuty User IDs to their desired display names and email addresses.
-# For example: 'P9TH8KT': {'name': 'Sreekanth Chityala', 'email': 'sreekanth.chityala@ibm.com'}
+# --- IMPORTANT: HARDCODED PAGERDUTY USER DETAILS ---
+# These are the actual names and emails you provided earlier, used for the dropdown.
 HARDCODED_PD_USER_DETAILS = {
     'PHIJZ8M': {'name': 'Gokilavani Dhanaraj', 'email': 'gokilavani.dhanaraj@ibm.com'},
     'P9TH8KT': {'name': 'Sreekanth Chityala', 'email': 'sreekanth.chityala@ibm.com'},
     'PKE13WP': {'name': 'Nikhilesh Kumar', 'email': 'nikhilesh.kumar12@ibm.com'},
-    'PH4D2GM': {'name': 'Pratik Chawda', 'email': 'prchawda@ibm.com'},
+    'PH4D3GM': {'name': 'Pratik Chawda', 'email': 'prchawda@ibm.com'}, # Corrected ID from PH4D2GM based on TARGET_USER_IDS
     'PYJRQN2': {'name': 'Sumit Chakrabarti', 'email': 'sumchak1@in.ibm.com'},
     'PBTJ9SG': {'name': 'Christopher Duesman', 'email': 'Chris.Duesman@ibm.com'},
     'PHBX7BZ': {'name': 'Silpa Akkina', 'email': 'Silpa.Akkina1@ibm.com'},
 }
+
+# --- Slack Channel for On-Call Schedule Updates ---
+# IMPORTANT: This is the hardcoded channel ID where update messages will be sent.
+ONCALL_UPDATE_CHANNEL_ID = 'C091H9T3Y00'
 
 PAGERDUTY_BASE_URL = "https://api.pagerduty.com"
 MAX_GAP_FOR_CONSOLIDATION = timedelta(hours=1)
@@ -50,8 +53,7 @@ PAGERDUTY_API_TIMEOUT = 15.0
 # Global cache for PagerDuty schedules and users to avoid repeated API calls
 _CACHED_PD_SCHEDULES: List[Dict[str, Any]] = []
 _LAST_SCHEDULE_FETCH_TIME: Optional[datetime] = None
-# The _CACHED_PD_USERS and _LAST_USER_FETCH_TIME are largely unused for the dropdown now.
-_CACHED_PD_USERS: List[Dict[str, Any]] = []
+_CACHED_PD_USERS: List[Dict[str, Any]] = [] # This cache is largely unused for the dropdown now.
 _LAST_USER_FETCH_TIME: Optional[datetime] = None
 
 # --- Initialization Functions ---
@@ -91,6 +93,28 @@ def set_slack_client_for_oncall_service(client: Any):
     global slack_client_for_oncall_service
     slack_client_for_oncall_service = client
     logger.info("Slack client for on-call service has been set.")
+
+# --- Slack Message Sending Function ---
+async def send_schedule_update_message(channel: str, message: str):
+    """
+    Sends a Slack message to the specified channel.
+    """
+    if slack_client_for_oncall_service is None:
+        logger.error("Slack client not set in oncall_service. Cannot send schedule update message.")
+        return
+
+    try:
+        response = await slack_client_for_oncall_service.chat_postMessage(
+            channel=channel,
+            text=message
+        )
+        if response["ok"]:
+            logger.info(f"Successfully sent schedule update message to channel {channel}")
+        else:
+            logger.error(f"Failed to send schedule update message to channel {channel}: {response.get('error')}")
+    except Exception as e:
+        logger.error(f"Error sending schedule update message to channel {channel}: {e}", exc_info=True)
+
 
 # --- PagerDuty API Interaction Functions (retained for other functionalities, not for dropdown) ---
 async def _fetch_and_cache_pagerduty_schedules() -> List[Dict[str, Any]]:
@@ -175,7 +199,6 @@ async def _fetch_and_cache_pagerduty_users(query: Optional[str] = None) -> List[
     except Exception as e:
         logger.error(f"An unexpected error occurred during user fetch: {e}", exc_info=True)
         return []
-
 
 async def fetch_oncall_schedule_from_pagerduty(user_ids: List[str], days_in_future: int = 7) -> Optional[List[Dict[str, Any]]]:
     """
@@ -780,29 +803,13 @@ async def open_add_schedule_modal(client: Any, trigger_id: str):
 
         # --- Generate user options from HARDCODED_PD_USER_DETAILS ---
         dynamic_user_options = []
-        # First, add users from TARGET_USER_IDS using HARDCODED_PD_USER_DETAILS
-        for user_id_val in TARGET_USER_IDS:
-            user_detail = HARDCODED_PD_USER_DETAILS.get(user_id_val)
-            if user_detail:
-                option_text = f"{user_detail['name']} ({user_detail['email']})"
-                dynamic_user_options.append({
-                    "text": {"type": "plain_text", "text": option_text},
-                    "value": user_id_val
-                })
-            else:
-                logger.warning(f"User ID '{user_id_val}' from TARGET_USER_IDS not found in HARDCODED_PD_USER_DETAILS.")
-
-        # Optionally, add other users from HARDCODED_PD_USER_DETAILS not in TARGET_USER_IDS (e.g., specific test users)
+        # Add users from HARDCODED_PD_USER_DETAILS
         for user_id_val, user_detail in HARDCODED_PD_USER_DETAILS.items():
-            if user_id_val not in TARGET_USER_IDS: # Check if it's already added from TARGET_USER_IDS
-                # Check if it's already added as a value
-                if user_id_val not in [opt['value'] for opt in dynamic_user_options]:
-                    option_text = f"{user_detail['name']} ({user_detail['email']})"
-                    dynamic_user_options.append({
-                        "text": {"type": "plain_text", "text": option_text},
-                        "value": user_id_val
-                    })
-
+            option_text = f"{user_detail['name']} ({user_detail['email']})"
+            dynamic_user_options.append({
+                "text": {"type": "plain_text", "text": option_text},
+                "value": user_id_val
+            })
 
         # Sort the options alphabetically by text for better UX
         dynamic_user_options.sort(key=lambda x: x['text']['text'])
@@ -838,7 +845,7 @@ async def open_add_schedule_modal(client: Any, trigger_id: str):
                     "type": "static_select",
                     "action_id": "user_select_action",
                     "placeholder": {"type": "plain_text", "text": "Select a user"},
-                    "options": dynamic_user_options # <--- NOW USING DYNAMICALLY GENERATED OPTIONS FROM HARDCODED_PD_USER_DETAILS
+                    "options": dynamic_user_options # <--- NOW USING HARDCODED OPTIONS
                 }
             },
             {
@@ -941,17 +948,13 @@ async def handle_schedule_submission(client: Any, user_id: str, view: Dict[str, 
 
         selected_schedule_text = state_values.get('pd_schedule_block', {}).get('schedule_select_action', {}).get('selected_option', {}).get('text', {}).get('text', 'Unknown Schedule')
         
-        # Determine the user's display name and email for the message
+        # Retrieve selected user's name/email from HARDCODED_PD_USER_DETAILS for confirmation message
         selected_user_display_name = "Unknown User"
-        user_details_from_hardcoded = HARDCODED_PD_USER_DETAILS.get(user_id_pd)
-        if user_details_from_hardcoded:
-            selected_user_display_name = f"{user_details_from_hardcoded.get('name', 'Unknown Name')} ({user_details_from_hardcoded.get('email', 'No email available')})"
-        else:
-            # Fallback if the user_id_pd wasn't found in HARDCODED_PD_USER_DETAILS
-            # (e.g., if you switch back to fetching dynamically and cache misses, or for new IDs)
-            selected_user_display_name = f"User ID: {user_id_pd}"
+        user_details_for_confirm = HARDCODED_PD_USER_DETAILS.get(user_id_pd)
+        if user_details_for_confirm:
+            selected_user_display_name = f"{user_details_for_confirm['name']} ({user_details_for_confirm['email']})"
 
-
+        # --- Message to the user who submitted the form (ephemeral) ---
         confirmation_message = (
             f"✅ Successfully created on-call override:\n"
             f"• *User:* {selected_user_display_name}\n"
@@ -960,7 +963,7 @@ async def handle_schedule_submission(client: Any, user_id: str, view: Dict[str, 
         )
         await client.chat_postEphemeral(channel=user_id, user=user_id, text=confirmation_message)
 
-        # Send update message to the designated channel
+        # --- Message to the designated channel (public) ---
         update_message_for_channel = (
             f"🗓️ *New PagerDuty On-Call Override Created!* 🗓️\n"
             f"• *User:* {selected_user_display_name}\n"
@@ -1026,22 +1029,3 @@ async def search_pagerduty_schedules_for_slack_options(query: str) -> List[Dict[
         options = options[:100]
     logger.debug(f"Found {len(options)} options for query '{query}')")
     return options
-
-async def send_schedule_update_message(channel: str, message: str):
-    """
-    Sends a Slack message to the specified channel.
-    """
-    if slack_client_for_oncall_service is None:
-        logger.error("Slack client not set in oncall_service. Cannot send schedule update message.")
-        return
-    try:
-        response = await slack_client_for_oncall_service.chat_postMessage(
-            channel=channel,
-            text=message
-        )
-        if response["ok"]:
-            logger.info(f"Successfully sent schedule update message to channel {channel}")
-        else:
-            logger.error(f"Failed to send schedule update message to channel {channel}: {response.get('error')}")
-    except Exception as e:
-        logger.error(f"Error sending schedule update message to channel {channel}: {e}", exc_info=True)
