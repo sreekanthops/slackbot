@@ -8,10 +8,12 @@ import pytz
 from typing import List, Dict, Any, Optional
 import os
 import logging
+
 from slack_bolt.async_app import AsyncApp
 from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
 from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.errors import SlackApiError
+
 from dotenv import load_dotenv
 
 # --- Import Services ---
@@ -24,7 +26,10 @@ from services.task_list import (
 )
 import services.tasks.reminders as reminders
 import services.knowledge_base as knowledge_base_service
-import services.oncall as oncall_service # Make sure oncall.py is renamed to oncall_service.py
+import services.oncall as oncall_service
+import services.vulnerability as vulnerability_service
+import services.auto_label_logic as auto_label_logic_service
+
 
 # Load environment variables from .env file
 load_dotenv()
@@ -33,6 +38,8 @@ load_dotenv()
 logging.basicConfig(level=logging.DEBUG, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
+# Ensure BOT_TIMEZONE is always set from environment, defaulting to Asia/Kolkata
+# This global variable will be used consistently across main.py
 os.environ.setdefault("BOT_TIMEZONE", "Asia/Kolkata")
 BOT_TIMEZONE_STR = os.environ.get("BOT_TIMEZONE", "UTC")
 NETTOOLS_BOT_CHANNEL_ID = os.environ.get("NETTOOLS_BOT_CHANNEL_ID")
@@ -69,14 +76,20 @@ async def initialize_all_services(client: AsyncWebClient):
     """
     initialize_task_service(data_dir=DATA_DIR)
     logger.info("Task service initialized.")
-    reminders.initialize_reminder_system(client)
+
+    # Pass BOT_TIMEZONE_STR to reminders initialization
+    reminders.initialize_reminder_system(client, BOT_TIMEZONE_STR)
     logger.info("Reminder system initialized.")
+
     knowledge_base_service.initialize_knowledge_base_system()
     logger.info("Knowledge base service initialized.")
-    # Correctly initialize oncall_service with the timezone string
+
     oncall_service.initialize_oncall_service(BOT_TIMEZONE_STR)
-    oncall_service.set_slack_client_for_oncall_service(client) # Set the Slack client for oncall service
+    oncall_service.set_slack_client_for_oncall_service(client)
     logger.info("On-call service initialized.")
+
+    logger.info("Vulnerability service module loaded.") # No explicit initialization needed for vulnerability_service
+
     logger.info("All modular services initialized.")
 
 # --- Custom Middleware (optional, but good for debugging) ---
@@ -222,7 +235,7 @@ async def handle_app_home_opened(client, event, logger):
                                 },
                                 "action_id": "open_kb_modal"
                             },
-                             { # NEW BUTTON FOR ADDING ON-CALL SCHEDULE
+                             {
                                 "type": "button",
                                 "text": {
                                     "type": "plain_text",
@@ -230,6 +243,15 @@ async def handle_app_home_opened(client, event, logger):
                                     "emoji": True
                                 },
                                 "action_id": "open_add_oncall_schedule_modal"
+                            },
+                            { # NEW BUTTON FOR VULNERABILITY FEATURES
+                                "type": "button",
+                                "text": {
+                                    "type": "plain_text",
+                                    "text": "🛡️ Vulnerability Tools",
+                                    "emoji": True
+                                },
+                                "action_id": "open_vulnerability_menu"
                             }
                         ]
                     },
@@ -272,15 +294,19 @@ async def general_message_handler(message, say, logger):
     user_id = message.get("user")
     channel_id = message.get("channel")
     text_raw = message.get("text")
+
     if message.get("subtype") == "bot_message" or "bot_id" in message or user_id is None:
         logger.debug(f"Ignoring message from bot or without user: {message.get('subtype') or message.get('bot_id')}")
         return
+
     if message.get("subtype") and message["subtype"] != "message_changed":
         logger.debug(f"Ignoring message with subtype: {message.get('subtype')} - {text_raw}")
         return
+
     if text_raw is None:
         logger.debug(f"Ignoring message with no text content: {message}")
         return
+
     bot_user_id = None
     try:
         auth_test_response = await app.client.auth_test()
@@ -290,15 +316,20 @@ async def general_message_handler(message, say, logger):
     except Exception as e:
         logger.error(f"Error getting bot user ID: {e}", exc_info=True)
         return
+
     is_direct_mention = bot_user_id and f"<@{bot_user_id}>" in text_raw
     is_dedicated_channel_or_dm = (channel_id == NETTOOLS_BOT_CHANNEL_ID) or (message.get("channel_type") == 'im')
+
     logger.debug(f"Message received: '{text_raw}' from <@{user_id}> in {channel_id}")
     logger.debug(f"is_direct_mention: {is_direct_mention}")
     logger.debug(f"is_dedicated_channel_or_dm: {is_dedicated_channel_or_dm}")
+
     if not is_dedicated_channel_or_dm and not is_direct_mention:
         logger.debug(f"Message not for bot (neither dedicated channel/DM nor direct mention). Ignoring.")
         return
+
     cleaned_text = re.sub(re.escape(f"<@{bot_user_id}>"), "", text_raw).strip() if is_direct_mention else text_raw.strip()
+
     await general_message_handler_logic(
         text_raw=cleaned_text,
         user_id=user_id,
@@ -319,7 +350,6 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
         blocks: List[Dict[str, Any]] = []
         fallback_text = "On-call information"
         num_days = None
-
         if oncall_match.group(2): # Check if a number of days was provided
             try:
                 num_days = int(oncall_match.group(2))
@@ -376,7 +406,7 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                             "action_id": "oncall_1month_button",
                             "style": "primary"
                         },
-                         { # NEW BUTTON FOR ADDING ON-CALL SCHEDULE IN GENERAL HELP
+                         {
                             "type": "button",
                             "text": {
                                 "type": "plain_text",
@@ -408,7 +438,6 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
         await say_function(text="To add an on-call schedule, please use the dedicated `📞 Add On-Call Schedule` button in my App Home, or the `/oncall-schedule` slash command. This feature requires an interactive form.")
         return
 
-
     # --- TASK LIST COMMANDS ---
     if re.match(r"^(todo|to-do|tasks|task)$", cleaned_text_lower):
         logger.info(f"Received 'todo' command from user {user_id}. Presenting To-Do menu in DM.")
@@ -438,10 +467,54 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
         await say_function(text="", blocks=[{"type": "divider"}])
         return
 
+    # --- VULNERABILITY COMMANDS (NEW) ---
+    if cleaned_text_lower == "vulnerability" or cleaned_text_lower == "vuln":
+        logger.info(f"User {user_id} requested vulnerability menu via text. Opening modal.")
+        if client:
+            if is_direct_mention or channel_id == NETTOOLS_BOT_CHANNEL_ID:
+                await say_function(
+                    channel=channel_id, 
+                    text="To access vulnerability tools, please click the '🛡️ Vulnerability Tools' button in my App Home (find me in your Slack Apps) or use the `/vuln-tools` slash command."
+                )
+            else:
+                await say_function(
+                    channel=channel_id,
+                    text=f"Hey <@{user_id}>, to access vulnerability tools, please go to my App Home or use the `/vuln-tools` slash command. Alternatively, `@mention` me with `vulnerability`."
+                )
+        await say_function(text="", blocks=[{"type": "divider"}])
+        return
+    
+    # --- AUTO LABEL COMMAND (TEXT) ---
+    if cleaned_text_lower == "auto label" or cleaned_text_lower == "auto-label":
+        logger.info(f"User {user_id} requested auto-labeling via text. Opening service selection modal.")
+        if client:
+            if is_direct_mention or channel_id == NETTOOLS_BOT_CHANNEL_ID:
+                await say_function(
+                    channel=channel_id,
+                    text="To auto-label vulnerability tickets, please use the '🏷️ Auto Label Vuln Tickets' button from the '🛡️ Vulnerability Tools' menu in my App Home, or the `/vuln-tools auto-label` slash command. This feature requires an interactive selection."
+                )
+            else:
+                await say_function(
+                    channel=channel_id,
+                    text=f"Hey <@{user_id}>, to auto-label vulnerability tickets, please use the appropriate button in my App Home or `/vuln-tools auto-label`."
+                )
+        await say_function(text="", blocks=[{"type": "divider"}])
+        return
+    
+    # --- VIEW VULN TICKETS COMMAND (TEXT) ---
+    if cleaned_text_lower == "vuln tickets" or cleaned_text_lower == "vulnerability tickets":
+        logger.info(f"User {user_id} requested to view vulnerability tickets via text.")
+        # This will now use the new logic, and posts directly to the channel
+        await vulnerability_service.view_vuln_tickets_slack_blocks(user_id, client, channel_id) # Pass client and channel_id
+        await say_function(text="", blocks=[{"type": "divider"}])
+        return
+
+
     # --- HELP COMMANDS ---
     if cleaned_text_lower.startswith("help"):
         match_general_help = re.match(r"^(help)$", cleaned_text_lower)
         match_service_help = re.match(r"^(help)\s+(.+)$", cleaned_text_lower)
+
         if match_general_help:
             logger.info("Received general help command.")
             general_text_block = {
@@ -521,7 +594,7 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                             "• `oncall next 7 days`: See the full schedule for the next week.\n"
                             "• `oncall next 30 days`: See the full schedule for the next month.\n"
                             "• `oncall <number> days`: See schedule for a custom number of days.\n"
-                            "• `/oncall-schedule`: Add a new on-call override." # Added new slash command help
+                            "• `/oncall-schedule`: Add a new on-call override."
                 }
             })
             blocks.append({
@@ -560,7 +633,7 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                         "value": "1_month_oncall",
                         "style": "primary"
                     },
-                     { # NEW BUTTON FOR ADDING ON-CALL SCHEDULE IN HELP MENU
+                     {
                         "type": "button",
                         "text": {
                             "type": "plain_text",
@@ -568,6 +641,53 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                             "emoji": True
                         },
                         "action_id": "open_add_oncall_schedule_modal"
+                    }
+                ]
+            })
+            blocks.append({"type": "divider"})
+            blocks.append({ # NEW SECTION FOR VULNERABILITY HELP
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": "*🛡️ Vulnerability Tools*\n"
+                            "• `vulnerability` or `vuln`: Opens a menu for vulnerability features.\n"
+                            "• `/vuln-tools` : Slash command for vuln tools.\n"
+                            "• `auto label`: (Opens selection modal) Runs the auto-labeling script for vuln tickets.\n"
+                            "• `vuln tickets`: View vulnerability tickets report." # Updated description
+                }
+            })
+            blocks.append({
+                "type": "actions",
+                "elements": [
+                    {
+                        "type": "button",
+                        "text": {
+                            "type": "plain_text",
+                            "text": "🛡️ Open Vuln Menu",
+                            "emoji": True
+                        },
+                        "action_id": "open_vulnerability_menu",
+                        "style": "primary"
+                    },
+                    {
+                        "type": "button",
+                        "text": {
+                            "type": "plain_text",
+                            "text": "🏷️ Auto Label",
+                            "emoji": True
+                        },
+                        "action_id": "open_auto_label_modal",
+                        "style": "primary"
+                    },
+                    {
+                        "type": "button",
+                        "text": {
+                            "type": "plain_text",
+                            "text": "🎫 View Vuln Tickets",
+                            "emoji": True
+                        },
+                        "action_id": "view_vuln_tickets_report", # Changed action ID
+                        "style": "primary"
                     }
                 ]
             })
@@ -585,9 +705,11 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                 await say_function(text="Nettools Bot Help", blocks=blocks)
             except Exception as e:
                 logger.error(f"Error sending general help message: {e}", exc_info=True)
+
         elif match_service_help:
             service_query = match_service_help.group(2).lower()
             matched_service_key = knowledge_base_service.find_matching_service(service_query)
+
             if matched_service_key:
                 logger.info(f"Received help for service: '{matched_service_key}' (original query: '{service_query}').")
                 blocks, fallback_text = knowledge_base_service.get_service_help_blocks(matched_service_key, user_id=user_id)
@@ -703,9 +825,7 @@ async def handle_oncall_today_button_click(ack, body, respond, client, logger):
     user_id = body["user"]["id"]
     channel_id = body["channel"]["id"]
     logger.info(f"User <@{user_id}> clicked 'Today's On-Call' button.")
-    
     await respond(text="Fetching on-call data, please wait...")
-
     try:
         blocks, fallback_text = await oncall_service.get_oncall_today_slack_blocks(user_id)
         await client.chat_postMessage(
@@ -726,9 +846,7 @@ async def handle_oncall_1week_button_click(ack, body, respond, client, logger):
     user_id = body["user"]["id"]
     channel_id = body["channel"]["id"]
     logger.info(f"User <@{user_id}> clicked 'Next 7 Days On-Call' button.")
-
     await respond(text="Fetching on-call data, please wait...")
-
     try:
         blocks, fallback_text = await oncall_service.get_oncall_1week_slack_blocks(user_id)
         await client.chat_postMessage(
@@ -749,9 +867,7 @@ async def handle_oncall_1month_button_click(ack, body, respond, client, logger):
     user_id = body["user"]["id"]
     channel_id = body["channel"]["id"]
     logger.info(f"User <@{user_id}> clicked 'Next 30 Days On-Call' button.")
-
     await respond(text="Fetching on-call data, please wait...")
-
     try:
         blocks, fallback_text = await oncall_service.get_oncall_1month_slack_blocks(user_id)
         await client.chat_postMessage(
@@ -772,6 +888,7 @@ async def handle_kb_button_click(ack, body, say, logger):
     channel_id = body["channel"]["id"]
     action_id = body["actions"][0]["action_id"]
     selected_query = body["actions"][0]["value"]
+
     match = re.match(r"^([a-zA-Z0-9_-]+)_topic_query_button_.*", action_id)
     if not match:
         logger.error(f"Could not parse service name from action_id: {action_id}")
@@ -781,8 +898,10 @@ async def handle_kb_button_click(ack, body, say, logger):
         ])
         await say(channel=channel_id, text="", blocks=[{"type": "divider"}])
         return
+
     service_name = match.group(1)
     logger.info(f"User <@{user_id}> clicked {service_name} button for query: '{selected_query}' in channel {channel_id}")
+
     blocks, fallback_text = knowledge_base_service.process_button_query(
         service_name, selected_query, user_id
     )
@@ -806,7 +925,9 @@ async def handle_service_help_button_click(ack, body, say, logger):
     action_id = body["actions"][0]["action_id"]
     service_key_from_value = body["actions"][0]["value"]
     service_key = service_key_from_value.replace('_', '-')
+
     logger.info(f"User <@{user_id}> clicked service help button for service: '{service_key}' in channel {channel_id}")
+
     blocks, fallback_text = knowledge_base_service.get_service_help_blocks(service_key, user_id)
     blocks.append(admin_reload_message_block)
     blocks.append({"type": "divider"})
@@ -852,21 +973,145 @@ async def handle_submit_quick_reminder_message(ack, body, say, logger):
         scheduled_time_timestamp = decoded_payload["time"]
         target_channel_for_reminder = decoded_payload["channel"]
         target_user_for_reminder = decoded_payload["user"]
+
+        # Ensure scheduled_time_timestamp is used correctly for datetime conversion
         scheduled_time_bot_tz = datetime.fromtimestamp(scheduled_time_timestamp, tz=pytz.timezone(BOT_TIMEZONE_STR))
+
         logger.info(f"Submitting quick reminder from button for <@{user_id}>: '{reminder_message}' at {scheduled_time_bot_tz} in {target_channel_for_reminder}")
+
         await reminders.set_new_reminder(
             message=reminder_message,
             scheduled_time=scheduled_time_bot_tz,
             target_channel=target_channel_for_reminder,
             user_id=target_user_for_reminder,
-            say_function=say
+            say_function=say # Use the say function provided by Bolt
         )
     except Exception as e:
         logger.error(f"Error processing quick reminder message submission: {e}", exc_info=True)
         await say(channel=current_context_channel_id, text=f"Oops, something went wrong when setting your quick reminder. Error: {e}")
     await say(channel=current_context_channel_id, text="", blocks=[{"type": "divider"}])
 
+
+# --- Quick Reminder Button Handlers ---
+# Updated to use a regex to catch all action_ids starting with "open_quick_reminder_modal_"
+@app.action(re.compile(r"^open_quick_reminder_modal_.*"))
+async def handle_open_quick_reminder_modal(ack, body, client, logger):
+    await ack()
+    user_id = body["user"]["id"]
+    trigger_id = body["trigger_id"]
+    
+    # The 'value' from the button action contains the time offset info as a JSON string
+    button_value_str = body["actions"][0]["value"]
+    button_payload = json.loads(button_value_str)
+
+    time_offset_value = button_payload["time_offset_value"]
+    time_offset_unit = button_payload["time_offset_unit"]
+
+    # Generate a descriptive placeholder for the modal based on the selected time
+    # This handles singular/plural for the unit in the placeholder text
+    unit_display = time_offset_unit.rstrip('s') # Remove 's' for singular base
+    if time_offset_value > 1:
+        unit_display += 's' # Add 's' back if value is plural
+    placeholder_text = f"e.g., Remind me to do something in {time_offset_value} {unit_display}"
+
+    # Create a private_metadata field to pass the time offset to the view submission handler
+    private_metadata = json.dumps({
+        "time_offset_value": time_offset_value,
+        "time_offset_unit": time_offset_unit
+    })
+
+    try:
+        await client.views_open(
+            trigger_id=trigger_id,
+            view={
+                "type": "modal",
+                "callback_id": "submit_quick_reminder_modal_with_message", # Unique callback_id
+                "title": {"type": "plain_text", "text": "Set Quick Reminder"},
+                "private_metadata": private_metadata, # Pass the time offset data here
+                "blocks": [
+                    {
+                        "type": "section",
+                        "text": {
+                            "type": "mrkdwn",
+                            "text": f"You've chosen a quick reminder for *{time_offset_value} {unit_display}* from now. What should I remind you about?"
+                        }
+                    },
+                    {
+                        "type": "input",
+                        "block_id": "reminder_message_block",
+                        "label": {"type": "plain_text", "text": "Reminder Message"},
+                        "element": {
+                            "type": "plain_text_input",
+                            "action_id": "reminder_message_input",
+                            "multiline": True,
+                            "placeholder": {"type": "plain_text", "text": placeholder_text}
+                        }
+                    }
+                ],
+                "submit": {"type": "plain_text", "text": "Set Reminder"}
+            }
+        )
+        logger.info(f"Opened quick reminder modal for user {user_id} with time offset {time_offset_value} {time_offset_unit}.")
+    except Exception as e:
+        logger.error(f"Error opening quick reminder modal: {e}", exc_info=True)
+        await client.chat_postEphemeral(
+            channel=body["channel"]["id"],
+            user=user_id,
+            text=f"❌ Failed to open reminder form: {e}"
+        )
+
+
+@app.view("submit_quick_reminder_modal_with_message") # Handle submission from the new modal
+async def submit_quick_reminder_modal_with_message(ack, view, client, body, say, logger):
+    await ack()
+    user_id = body["user"]["id"]
+    
+    # Retrieve the private_metadata which contains the time offset info
+    private_metadata = json.loads(view["private_metadata"])
+    time_offset_value = private_metadata["time_offset_value"]
+    time_offset_unit = private_metadata["time_offset_unit"]
+
+    reminder_message = view["state"]["values"]["reminder_message_block"]["reminder_message_input"]["value"]
+
+    if not reminder_message or not reminder_message.strip():
+        await client.chat_postEphemeral(
+            channel=user_id, # Send to user's DM for modal submission errors
+            user=user_id,
+            text="❌ Reminder message cannot be empty. Please provide a message for your reminder."
+        )
+        return
+
+    try:
+        # Calculate the scheduled time relative to now in the bot's timezone
+        now_in_bot_tz = datetime.now(pytz.timezone(BOT_TIMEZONE_STR))
+        
+        scheduled_time = now_in_bot_tz + timedelta(**{time_offset_unit: time_offset_value})
+
+        # Call the set_new_reminder function from reminders service
+        success = await reminders.set_new_reminder(
+            message=reminder_message,
+            scheduled_time=scheduled_time,
+            target_channel=user_id, # Quick reminders go to user's DM
+            user_id=user_id,
+            say_function=say # Use the say function provided by Bolt
+        )
+
+        if success:
+            logger.info(f"Quick reminder set successfully by {user_id} for {time_offset_value} {time_offset_unit}.")
+        else:
+            logger.warning(f"Failed to set quick reminder by {user_id} for {time_offset_value} {time_offset_unit}. (Likely time in past)")
+
+    except Exception as e:
+        logger.error(f"Error submitting quick reminder modal: {e}", exc_info=True)
+        await client.chat_postEphemeral(
+            channel=user_id, # Send to user's DM
+            user=user_id,
+            text=f"❌ An error occurred while setting your quick reminder: {e}"
+        )
+
+
 # --- To-Do List Handlers ---
+
 async def present_todo_menu(client: AsyncWebClient, user_id: str, trigger_id: str = None):
     if trigger_id:
         try:
@@ -942,6 +1187,7 @@ async def submit_add_task_modal(ack, view, client, body):
     await ack()
     user_id = body["user"]["id"]
     raw_task_description = view["state"]["values"]["task_input_block"]["task_description_input"]["value"]
+
     if not raw_task_description or not raw_task_description.strip():
         response_blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": "❌ Task description cannot be empty. Please try again."}}]
         response_blocks.extend(TODO_MENU_BLOCKS)
@@ -995,7 +1241,7 @@ async def view_all_tasks_in_dm(client: AsyncWebClient, user_id: str):
         blocks.append({"type": "header", "text": {"type": "plain_text", "text": "Your To-Do List"}})
         if open_tasks:
             blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "*📝 Open Tasks:*"}})
-            for i, task in enumerate(open_tasks):
+            for task in open_tasks: 
                 blocks.append({
                     "type": "section",
                     "text": {
@@ -1005,9 +1251,10 @@ async def view_all_tasks_in_dm(client: AsyncWebClient, user_id: str):
                 })
         else:
             blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "🎉 No open tasks! You're all caught up."}})
+
         if completed_tasks:
             blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "\n*✅ Completed Tasks:*"}})
-            for i, task in enumerate(completed_tasks):
+            for task in completed_tasks: 
                 blocks.append({
                     "type": "section",
                     "text": {
@@ -1015,7 +1262,6 @@ async def view_all_tasks_in_dm(client: AsyncWebClient, user_id: str):
                         "text": f"• ~{task['description']}~"
                     }
                 })
-
     blocks.append({"type": "divider"})
     blocks.extend(TODO_MENU_BLOCKS)
     await post_to_user_dm(client, user_id, blocks, "Your To-Do List")
@@ -1026,6 +1272,7 @@ async def open_mark_complete_modal(ack, body, client):
     await ack()
     user_id = body["user"]["id"]
     open_tasks = get_tasks(user_id, completed=False)
+
     if not open_tasks:
         response_blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": "✅ You have no open tasks to mark complete!"}}]
         response_blocks.extend(TODO_MENU_BLOCKS)
@@ -1097,6 +1344,7 @@ async def open_delete_task_modal(ack, body, client):
     await ack()
     user_id = body["user"]["id"]
     all_tasks = get_tasks(user_id, completed=None)
+
     if not all_tasks:
         response_blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": "🗑️ You have no tasks to delete!"}}]
         response_blocks.extend(TODO_MENU_BLOCKS)
@@ -1170,6 +1418,7 @@ async def open_reminder_modal(ack, body, client):
     trigger_id = body["trigger_id"]
     await reminders.open_reminder_modal(client, trigger_id)
 
+
 @app.view("submit_reminder_modal")
 async def submit_reminder_modal(ack, view, client, body):
     await ack()
@@ -1189,54 +1438,94 @@ async def submit_kb_query_modal(ack, view, client, body):
     user_id = body["user"]["id"]
     await knowledge_base_service.handle_knowledge_base_query(client, user_id, view)
 
-
 # --- NEW ON-CALL SCHEDULE MANAGEMENT HANDLERS ---
 @app.command("/oncall-schedule")
 async def handle_oncall_schedule_slash_command(ack, body, client):
     await ack()
     trigger_id = body.get("trigger_id")
-    await oncall_service.open_add_schedule_modal(client, trigger_id)
+    user_id = body.get("user_id")
+    channel_id = body.get("channel_id")
+    await oncall_service.open_add_schedule_modal(client, trigger_id, channel_id, user_id)
 
 @app.action("open_add_oncall_schedule_modal")
 async def handle_open_add_oncall_schedule_modal(ack, body, client):
     await ack()
     trigger_id = body.get("trigger_id")
-    await oncall_service.open_add_schedule_modal(client, trigger_id)
+    user_id = body["user"]["id"]
+    channel_id = body["channel"]["id"]
+    await oncall_service.open_add_schedule_modal(client, trigger_id, channel_id, user_id)
 
 @app.view("submit_pagerduty_schedule_modal")
 async def submit_pagerduty_schedule_modal(ack, view, client, body):
-    await ack() # Acknowledge the view submission immediately
+    await ack()
     user_id = body["user"]["id"]
-    # Handle the submission; errors will be reported via ephemeral message
     await oncall_service.handle_schedule_submission(client, user_id, view)
 
-
 # Options Load Handler for PagerDuty user search (external_select)
-@app.options("user_select_action") # This action_id comes from the modal's external_select element
+@app.options("user_select_action")
 async def load_pagerduty_users_options(ack, payload):
-    await ack() # Acknowledge the options request
+    await ack()
     search_query = payload.get("value", "")
-    # Call the service function to get formatted options
     options = await oncall_service.search_pagerduty_users_for_slack_options(search_query)
-    # Return the options in the format Slack expects
     return {"options": options}
 
-# NEW: Options Load Handler for PagerDuty schedule search (external_select)
-@app.options("schedule_select_action") # This action_id matches the one in pd_schedule_block
+# Options Load Handler for PagerDuty schedule search (external_select)
+@app.options("schedule_select_action")
 async def load_pagerduty_schedules_options(ack, payload):
-    await ack() # Acknowledge the options request
+    await ack()
     search_query = payload.get("value", "")
-    # Call the new service function to get formatted options
     options = await oncall_service.search_pagerduty_schedules_for_slack_options(search_query)
-    # Return the options in the format Slack expects
     return {"options": options}
+
+# --- NEW VULNERABILITY FEATURE HANDLERS ---
+@app.command("/vuln-tools")
+async def handle_vuln_tools_slash_command(ack, body, client):
+    await ack()
+    trigger_id = body.get("trigger_id")
+    channel_id = body.get("channel_id")
+    await vulnerability_service.open_vulnerability_menu(client, trigger_id, channel_id)
+
+@app.action("open_vulnerability_menu")
+async def handle_open_vulnerability_menu(ack, body, client):
+    await ack()
+    trigger_id = body["trigger_id"]
+    channel_id = body["channel"]["id"]
+    await vulnerability_service.open_vulnerability_menu(client, trigger_id, channel_id)
+
+@app.action("open_auto_label_modal")
+async def handle_open_auto_label_modal(ack, body, client):
+    await ack()
+    trigger_id = body["trigger_id"]
+    channel_id = body["channel"]["id"]
+    await vulnerability_service.open_auto_label_modal(client, trigger_id, channel_id)
+
+@app.view("submit_auto_label_selection")
+async def submit_auto_label_selection(ack, view, client, body):
+    await ack()
+    user_id = body["user"]["id"]
+    private_metadata = json.loads(view.get("private_metadata", "{}"))
+    original_channel_id = private_metadata.get("channel_id", user_id)
+
+    await vulnerability_service.handle_auto_label_submission(client, user_id, view, original_channel_id)
+
+
+@app.action("view_vuln_tickets_report") # Changed action ID here
+async def handle_view_vuln_tickets_report(ack, body, client): # Changed function name
+    await ack()
+    user_id = body["user"]["id"]
+    channel_id = body["channel"]["id"] # Get channel ID from the action body
+    # Calling the service function, passing client and channel_id
+    blocks, fallback_text = await vulnerability_service.view_vuln_tickets_slack_blocks(user_id, client, channel_id)
+    # The vulnerability service function already posts the message, so we don't need `say` here.
+    # But it returns the blocks for consistency if needed elsewhere.
+    await client.chat_postMessage(channel=channel_id, blocks=blocks, text=fallback_text) # Post the report
+    logger.info(f"View vuln tickets initiated by {user_id}. Output posted to {channel_id}.")
 
 
 # --- Start Bot Function ---
 async def start_bot():
     """Main function to initialize services and start the Slack app."""
     logger.info("Bot is starting in Socket Mode...")
-
     if not os.environ.get("SLACK_BOT_TOKEN"):
         logger.error("Error: SLACK_BOT_TOKEN environment variable not set.")
         import sys; sys.exit(1)
@@ -1247,6 +1536,7 @@ async def start_bot():
         logger.error("Error: SLACK_SIGNING_SECRET environment variable not set (required for AsyncApp).")
         import sys; sys.exit(1)
 
+    # Initialize all services *before* starting the SocketModeHandler
     await initialize_all_services(app.client)
 
     handler = AsyncSocketModeHandler(app, os.environ.get("SLACK_APP_TOKEN"))
