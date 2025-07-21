@@ -13,7 +13,8 @@ from slack_bolt.async_app import AsyncApp
 from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
 from slack_sdk.web.async_client import AsyncWebClient
 from slack_sdk.errors import SlackApiError
-
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.cron import CronTrigger
 from dotenv import load_dotenv
 
 # --- Import Services ---
@@ -52,7 +53,6 @@ app = AsyncApp(
 )
 
 # --- Global variable for BOT_USER_ID ---
-# Initialize as None, will be set during bot startup.
 BOT_USER_ID: Optional[str] = None
 
 
@@ -77,18 +77,15 @@ async def initialize_all_services(client: AsyncWebClient):
     Initializes all modular services.
     This function should be called once the Slack app client is available.
     """
-    global BOT_USER_ID # Declare intent to modify global variable
-    if BOT_USER_ID is None: # Only fetch if not already set
+    global BOT_USER_ID
+    if BOT_USER_ID is None:
         try:
             bot_info = await client.auth_test()
             BOT_USER_ID = bot_info["user_id"]
             logger.info(f"Fetched BOT_USER_ID: {BOT_USER_ID}")
         except SlackApiError as e:
             logger.error(f"Error fetching bot user ID: {e}", exc_info=True)
-            # Decide how to handle this critical error: exit, or proceed with limited functionality
-            # For now, it's set up to continue, but commands relying on BOT_USER_ID might fail.
             pass
-
 
     initialize_task_service(data_dir=DATA_DIR)
     logger.info("Task service initialized.")
@@ -201,14 +198,6 @@ TODO_MENU_BLOCKS = [
 async def handle_app_home_opened(client, event, logger):
     try:
         user_id = event["user"]
-        # BOT_USER_ID is already initialized during app startup in initialize_all_services
-        # No need to re-fetch here unless you specifically want to confirm its value again.
-        # However, the `client.auth_test()` call here is redundant if it's done in initialize_all_services
-        # You could remove this:
-        # bot_info = await client.auth_test()
-        # global BOT_USER_ID
-        # BOT_USER_ID = bot_info["user_id"]
-
         await client.views_publish(
             user_id=user_id,
             view={
@@ -302,14 +291,6 @@ async def handle_app_mention(body: Dict, say, client: AsyncWebClient):
     channel_id = body["event"]["channel"]
     logger.info(f"App mention event received from {user_id} in {channel_id}: {text}")
 
-    # BOT_USER_ID is now guaranteed to be set if initialization was successful
-    # No need for this fallback logic here:
-    # global BOT_USER_ID
-    # if BOT_USER_ID is None:
-    #     bot_info = await client.auth_test()
-    #     BOT_USER_ID = bot_info["user_id"]
-
-    # Ensure BOT_USER_ID is not None before using it
     if BOT_USER_ID is None:
         logger.error("BOT_USER_ID is still None. Cannot process app mention.")
         await say(channel=channel_id, text="Error: Bot not fully initialized. Please try again later.")
@@ -344,17 +325,8 @@ async def general_message_handler(message: Dict, say, client: AsyncWebClient):
         logger.debug(f"Ignoring message with no text content: {message}")
         return
 
-    # BOT_USER_ID is now guaranteed to be set if initialization was successful
-    # No need for this fallback logic here:
-    # global BOT_USER_ID
-    # if BOT_USER_ID is None:
-    #     bot_info = await client.auth_test()
-    #     BOT_USER_ID = bot_info["user_id"]
-
-    # Ensure BOT_USER_ID is not None before using it
     if BOT_USER_ID is None:
         logger.error("BOT_USER_ID is still None. Cannot process general message.")
-        # Attempt to respond if possible, though it's a critical state
         if channel_id:
             await say(channel=channel_id, text="Error: Bot not fully initialized. Please try again later.")
         return
@@ -509,9 +481,9 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
         await say_function(text="", blocks=[{"type": "divider"}])
         return
 
-    # --- VULNERABILITY COMMANDS (Handle "vuln" / "vulnerability" to show button) ---
-    if cleaned_text_lower == "vulnerability" or cleaned_text_lower == "vuln":
-        logger.info(f"User {user_id} mentioned '{cleaned_text_lower}'. Responding with button to open vulnerability menu.")
+    # --- VULNERABILITY COMMANDS (NEW) ---
+    if cleaned_text_lower == "vulnerability" or cleaned_text_lower == "vuln" or cleaned_text_lower == "vulnerability tickets" or cleaned_text_lower == "vuln tickets":
+        logger.info(f"User {user_id} requested vulnerability menu via text. Opening modal.")
         await say_function(
             channel=channel_id,
             blocks=[
@@ -519,30 +491,28 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                     "type": "section",
                     "text": {
                         "type": "mrkdwn",
-                        "text": "Click the button below to access the Vulnerability Tools menu:"
+                        "text": "Click the button to access the Oculus Vulnerabilities:"
                     },
                     "accessory": {
                         "type": "button",
                         "text": {
                             "type": "plain_text",
-                            "text": "🛡️ Open Vulnerability Tools",
+                            "text": "🎫 View Vuln Tickets",
                             "emoji": True
                         },
-                        "action_id": "open_vulnerability_menu"
+                        "action_id": "view_vuln_tickets_report"
                     }
                 }
             ]
         )
-        await say_function(text="", blocks=[{"type": "divider"}])
+        await say_function(text="", blocks=[{"type": "divider"}]) 
         return
 
     # --- VIEW VULN TICKETS COMMAND (TEXT) ---
     if cleaned_text_lower == "vuln tickets" or cleaned_text_lower == "vulnerability tickets":
         logger.info(f"User {user_id} requested to view vulnerability tickets via text.")
-        blocks, fallback_text = await vulnerability_manager.view_vuln_tickets_slack_blocks(user_id, client, channel_id)
-        if blocks:
-            await say_function(blocks=blocks, text=fallback_text)
-        await say_function(text="", blocks=[{"type": "divider"}])
+        await vulnerability_manager.view_vuln_tickets_slack_blocks(user_id, client, channel_id)
+        await say(text="", blocks=[{"type": "divider"}])
         return
 
 
@@ -1472,22 +1442,22 @@ async def load_pagerduty_schedules_options(ack, payload):
 @app.action("open_vulnerability_menu")
 async def handle_open_vulnerability_menu(ack, body, client):
     await ack()
-    trigger_id = body["trigger"]["id"] # Corrected from body["trigger_id"]
+    trigger_id = body["trigger_id"]
     channel_id = body.get('channel', {}).get('id') or body.get('container', {}).get('channel_id')
     logger.info(f"Action 'open_vulnerability_menu' triggered by {body['user']['id']} with trigger_id: {trigger_id}")
     await vulnerability_manager.open_vulnerability_menu(client, trigger_id, channel_id)
 
 
-@app.action("view_vuln_tickets_report")
-async def handle_view_vuln_tickets_report(ack, body, client):
+@app.action("view_vuln_tickets_report") # Changed action ID here
+async def handle_view_vuln_tickets_report(ack, body, client): # Changed function name
     await ack()
     user_id = body["user"]["id"]
-    channel_id = body["channel"]["id"]
-    logger.info(f"Action 'view_vuln_tickets_report' triggered by {user_id} in channel {channel_id}.")
-
+    channel_id = body["channel"]["id"] # Get channel ID from the action body
+    # Calling the service function, passing client and channel_id
     blocks, fallback_text = await vulnerability_manager.view_vuln_tickets_slack_blocks(user_id, client, channel_id)
-
-    await client.chat_postMessage(channel=channel_id, blocks=blocks, text=fallback_text)
+    # The vulnerability service function already posts the message, so we don't need `say` here.
+    # But it returns the blocks for consistency if needed elsewhere.
+    await client.chat_postMessage(channel=channel_id, blocks=blocks, text=fallback_text) # Post the report
     logger.info(f"View vuln tickets initiated by {user_id}. Output posted to {channel_id}.")
 
 
@@ -1513,19 +1483,17 @@ async def handle_send_daily_vuln_report_now(ack, body, client, respond):
 
 
 # --- Scheduled/Periodic Task Integration ---
+
+# Initialize APScheduler (declare it globally or as part of your app's main class if you have one)
+scheduler = AsyncIOScheduler(timezone=BOT_TIMEZONE_STR)
+
 async def run_periodic_reports(client: AsyncWebClient):
     """
-    Periodically runs the scheduled vulnerability reports every minute for testing.
+    Function to be scheduled: runs the daily vulnerability reports.
     """
-    TESTING_INTERVAL_SECONDS = 60 # Run every 60 seconds (1 minute)
-
-    while True:
-        logger.info(f"Running periodic report. Next run in {TESTING_INTERVAL_SECONDS} seconds.")
-
-        await vulnerability_manager.send_all_scheduled_vuln_reports(client, manual_trigger=False)
-        logger.info("Periodic vulnerability report completed.")
-
-        await asyncio.sleep(TESTING_INTERVAL_SECONDS)
+    logger.info("Running scheduled vulnerability report.")
+    await vulnerability_manager.send_all_scheduled_vuln_reports(client, manual_trigger=False)
+    logger.info("Scheduled vulnerability report completed.")
 
 # --- Start Bot Function ---
 async def start_bot():
@@ -1547,7 +1515,10 @@ async def start_bot():
 
     await initialize_all_services(app.client)
 
-    asyncio.create_task(run_periodic_reports(app.client))
+    scheduler.add_job(run_periodic_reports, CronTrigger(hour=6, minute=0), args=[app.client])
+    scheduler.start()
+    logger.info(f"Scheduled daily vulnerability report for 6:00 AM {BOT_TIMEZONE_STR}.")
+
 
     handler = AsyncSocketModeHandler(app, os.environ.get("SLACK_APP_TOKEN"))
     await handler.start_async()
