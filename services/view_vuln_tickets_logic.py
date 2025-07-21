@@ -66,7 +66,7 @@ async def get_vuln_ticket_report() -> List[str]:
     COL_WIDTH_LINK = 11
 
     header_row = f"{'Label':<{COL_WIDTH_LABEL}} | {'Open Issues':<{COL_WIDTH_COUNT}} | Link"
-    report_lines.append(f"```{header_row}")
+    report_lines.append(f"{header_row}")
     separator_row = f"{'-'*COL_WIDTH_LABEL}-+-{'-'*COL_WIDTH_COUNT}-+-{'-'*COL_WIDTH_LINK}"
     report_lines.append(separator_row)
 
@@ -110,8 +110,6 @@ async def get_vuln_ticket_report() -> List[str]:
 
         data_row = f"{display_label:<{COL_WIDTH_LABEL}} | {str(count):<{COL_WIDTH_COUNT}} | <{url}|View Issues>"
         report_lines.append(data_row)
-        link_lines.append(f"{label} link→ {url}")
 
-    report_lines.append("```")  # End code block
     report_lines.extend(link_lines)
     return report_lines
