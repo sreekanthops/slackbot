@@ -19,7 +19,6 @@ from dotenv import load_dotenv
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 
-
 # --- Import Services ---
 from services.task_list import (
     initialize_task_service,
@@ -680,6 +679,11 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                         "type": "button",
                         "text": {"type": "plain_text", "text": "✉️ Send Daily Report Now", "emoji": True},
                         "action_id": "send_daily_vuln_report_now"
+                    },
+                    {
+                        "type": "button",
+                        "text": {"type": "plain_text", "text": "✉️ Add Auto Label", "emoji": True},
+                        "action_id": "add_auto_label"
                     }
                 ]
             })
@@ -1491,8 +1495,59 @@ async def handle_send_daily_vuln_report_now(ack, body, client, respond):
         )
     logger.info(f"Manual daily report trigger complete for user {user_id}.")
 
+# NEW ACTION HANDLER: Trigger manual daily report
+# In main.py, locate the handle_add_auto_label function (around line 1509)
+# In main.py, locate the handle_add_auto_label function (around line 1509 based on your traceback)
 
-# --- Scheduled/Periodic Task Integration ---
+# You will need to import SERVICE_MAP from vulnerability_manager.py
+# Add this import at the top of your main.py if not already present:
+# from services.vulnerability_manager import SERVICE_MAP
+
+# In main.py, locate the handle_add_auto_label function
+
+# In main.py, locate the handle_add_auto_label function
+
+@app.action("add_auto_label")
+async def handle_add_auto_label(ack, body, client, logger):
+    await ack()
+    user_id = body["user"]["id"]
+    logger.info(f"User {user_id} manually triggered 'Add Auto Label'.")
+
+    try:
+        feedback_messages = []
+
+        # Part 1: Service-specific auto-labeling
+        if hasattr(vulnerability_manager, 'SERVICE_MAP'):
+            for service_key in vulnerability_manager.SERVICE_MAP.keys():
+                logger.info(f"Running service-specific auto-labeling for: {service_key}")
+                # Assuming run_auto_labeling_for_service handles its own feedback/logging internally
+                service_output_lines = await vulnerability_manager.run_auto_labeling_for_service(service_key)
+                feedback_messages.extend(service_output_lines)
+        else:
+            feedback_messages.append("Error: SERVICE_MAP not found in vulnerability_manager. Cannot perform service-specific auto-labeling.")
+            logger.error("SERVICE_MAP not found in vulnerability_manager. Check vulnerability_manager.py for correct variable name and import.")
+
+
+        # Part 2: Month-year labeling for all issues
+        # Now calling the dedicated month-year labeling function
+        if hasattr(vulnerability_manager, 'label_issues_by_creation_month_year'):
+            logger.info("Starting general month-year labeling...")
+            month_year_output_lines = await vulnerability_manager.label_issues_by_creation_month_year()
+            feedback_messages.extend(month_year_output_lines)
+        else:
+            feedback_messages.append("Warning: label_issues_by_creation_month_year not found in vulnerability_manager. Skipping month-year labeling.")
+            logger.warning("label_issues_by_creation_month_year not found in vulnerability_manager.")
+
+
+        final_response_text = "\n".join(feedback_messages)
+        if not final_response_text: # If no feedback messages were generated
+            final_response_text = "Auto-labeling processes initiated. No specific output received, check logs for details."
+
+        await client.chat_postMessage(channel=body["channel"]["id"], text=final_response_text)
+
+    except Exception as e:
+        logger.error(f"Failed to run auto-labeling from 'Add Auto Label' button: {e}")
+        await client.chat_postMessage(channel=body["channel"]["id"], text=f"Error during auto-labeling: {e}")
 
 # Initialize APScheduler (declare it globally or as part of your app's main class if you have one)
 scheduler = AsyncIOScheduler(timezone=BOT_TIMEZONE_STR)
@@ -1514,6 +1569,14 @@ async def run_manual_daily_report_via_scheduler(client: AsyncWebClient):
     )
     logger.info("Auto-triggered manual daily report complete (10 AM IST).")
 
+# NEW function to trigger the "manual" report logic via scheduler (manual_trigger=True)
+async def run_auto_labeling_for_service(client: AsyncWebClient):
+    logger.info("Auto-triggering manual daily vulnerability report (10 AM IST).")
+    await vulnerability_manager.send_all_scheduled_vuln_reports(
+        client,
+        manual_trigger=True # This makes it behave like the "Send Daily Report Now" button
+    )
+    logger.info("Auto-triggered manual daily report complete (10 AM IST).")
 # --- Start Bot Function ---
 async def start_bot():
     """Main function to initialize services and start the Slack app."""
@@ -1534,7 +1597,7 @@ async def start_bot():
     # Initialize all services
     await initialize_all_services(app.client)
     # Schedule the existing 7 AM daily vulnerability report (automated)
-    scheduler.add_job(run_periodic_reports, CronTrigger(hour=7, minute=0), args=[app.client])
+    scheduler.add_job(run_periodic_reports, CronTrigger(hour=16, minute=5), args=[app.client])
     logger.info(f"Scheduled daily vulnerability report for 7:00 AM {BOT_TIMEZONE_STR} (automated).")
     # NEW: Schedule the manual daily vulnerability report to run automatically at 10 AM IST
     scheduler.add_job(run_manual_daily_report_via_scheduler, CronTrigger(hour=10, minute=00), args=[app.client])
