@@ -7,7 +7,8 @@ import os
 import re
 from datetime import datetime, timedelta
 import pytz
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
+import sys
 
 from slack_bolt.async_app import AsyncApp
 from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
@@ -16,8 +17,6 @@ from slack_sdk.errors import SlackApiError
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from dotenv import load_dotenv
-from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from apscheduler.triggers.cron import CronTrigger
 
 # --- Import Services ---
 from services.task_list import (
@@ -29,12 +28,18 @@ from services.task_list import (
 )
 import services.tasks.reminders as reminders
 import services.knowledge_base as knowledge_base_service
-import services.oncall as oncall_service
+
+# Placeholder for oncall service - assuming it's available or will be.
+# If oncall.py does not exist yet, you'll need to create a dummy file
+# or temporarily comment out related lines.
+try:
+    import services.oncall as oncall_service
+except ImportError:
+    logger.warning("On-call service not found. On-call features will be disabled.")
+    oncall_service = None
 
 # NEW: Import the consolidated vulnerability manager
 import services.vulnerability_manager as vulnerability_manager
-
-scheduler = AsyncIOScheduler(timezone="Asia/Kolkata")
 
 # Load environment variables from .env file
 load_dotenv()
@@ -57,7 +62,6 @@ app = AsyncApp(
 
 # --- Global variable for BOT_USER_ID ---
 BOT_USER_ID: Optional[str] = None
-
 
 # --- Global Data Paths (for services) ---
 DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
@@ -99,9 +103,12 @@ async def initialize_all_services(client: AsyncWebClient):
     knowledge_base_service.initialize_knowledge_base_system()
     logger.info("Knowledge base service initialized.")
 
-    oncall_service.initialize_oncall_service(BOT_TIMEZONE_STR)
-    oncall_service.set_slack_client_for_oncall_service(client)
-    logger.info("On-call service initialized.")
+    if oncall_service:
+        oncall_service.initialize_oncall_service(BOT_TIMEZONE_STR)
+        oncall_service.set_slack_client_for_oncall_service(client)
+        logger.info("On-call service initialized.")
+    else:
+        logger.warning("On-call service not initialized (module not found).")
 
     logger.info("Vulnerability manager module loaded.")
 
@@ -342,7 +349,7 @@ async def general_message_handler(message: Dict, say, client: AsyncWebClient):
     logger.debug(f"is_dedicated_channel_or_dm: {is_dedicated_channel_or_dm}")
 
     if not is_dedicated_channel_or_dm and not is_direct_mention:
-        logger.debug(f"Message not for bot (neither dedicated channel/DM nor direct mention). Ignoring.")
+        logger.debug(f"Ignoring message (neither dedicated channel/DM nor direct mention).")
         return
 
     cleaned_text = re.sub(re.escape(f"<@{BOT_USER_ID}>"), "", text_raw).strip() if is_direct_mention else text_raw.strip()
@@ -363,7 +370,7 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
 
     # --- ON-CALL COMMANDS ---
     oncall_match = re.match(r"^(oncall|who is oncall)\s*(?:(\d+)\s*(?:days?)?)?$", cleaned_text_lower)
-    if oncall_match:
+    if oncall_service and oncall_match:
         blocks: List[Dict[str, Any]] = []
         fallback_text = "On-call information"
         num_days = None
@@ -440,7 +447,7 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
         try:
             if blocks:
                 await say_function(blocks=blocks, text=fallback_text)
-        except Exception as e:
+        except Exception as e: # This except should be at the same level as the try
             logger.error(f"Error sending on-call message: {e}", exc_info=True)
             await say_function(channel=channel_id, blocks=[
                 {"type": "section", "text": {"type": "mrkdwn", "text": f"Oops, something went wrong fetching on-call information. Error: {e}"}},
@@ -448,13 +455,17 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
             ])
         await say_function(text="", blocks=[{"type": "divider"}])
         return
+    elif oncall_match: # If oncall_service is None but command was matched
+        await say_function(channel=channel_id, text="On-call features are currently disabled. Please contact the bot administrator.")
+        return
 
     # --- ON-CALL SCHEDULE MANAGEMENT (TEXT COMMAND) ---
-    if cleaned_text_lower == "oncall schedule" or cleaned_text_lower == "add oncall schedule":
+    if oncall_service and (cleaned_text_lower == "oncall schedule" or cleaned_text_lower == "add oncall schedule"):
         logger.info(f"User {user_id} requested to add on-call schedule via text. Instructing to use button/slash command.")
         await say_function(text="To add an on-call schedule, please use the dedicated `📞 Add On-Call Schedule` button in my App Home, or the `/oncall-schedule` slash command. This feature requires an interactive form.")
         return
 
+    # --- TASK LIST COMMANDS ---
     # --- TASK LIST COMMANDS ---
     if re.match(r"^(todo|to-do|tasks|task)$", cleaned_text_lower):
         logger.info(f"Received 'todo' command from user {user_id}. Presenting To-Do menu in DM.")
@@ -465,6 +476,7 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
         await say_function(text="", blocks=[{"type": "divider"}])
         return
 
+    # --- REMINDER COMMANDS ---
     # --- REMINDER COMMANDS ---
     if cleaned_text_lower.startswith("remind"):
         logger.info("Detected 'remind' command. Dispatching to reminder handler.")
@@ -484,9 +496,11 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
         await say_function(text="", blocks=[{"type": "divider"}])
         return
 
-    # --- VULNERABILITY COMMANDS (NEW) ---
-    if cleaned_text_lower == "vulnerability" or cleaned_text_lower == "vuln" or cleaned_text_lower == "vulnerability tickets" or cleaned_text_lower == "vuln tickets":
-        logger.info(f"User {user_id} requested vulnerability menu via text. Opening modal.")
+    # --- VULNERABILITY COMMANDS ---
+    # This block for generic "vulnerability" or "vuln" command
+    if cleaned_text_lower in ["vulnerability", "vuln"]:
+        logger.info(f"User {user_id} requested vulnerability menu via text. Opening modal or showing button.")
+        # Instead of opening a modal directly, we show a button, as modals need trigger_id
         await say_function(
             channel=channel_id,
             blocks=[
@@ -508,16 +522,32 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                 }
             ]
         )
-        await say_function(text="", blocks=[{"type": "divider"}]) 
+        await say_function(text="", blocks=[{"type": "divider"}])
         return
 
     # --- VIEW VULN TICKETS COMMAND (TEXT) ---
-    if cleaned_text_lower == "vuln tickets" or cleaned_text_lower == "vulnerability tickets":
+    if cleaned_text_lower in ["vuln tickets", "vulnerability tickets"]:
         logger.info(f"User {user_id} requested to view vulnerability tickets via text.")
-        await vulnerability_manager.view_vuln_tickets_slack_blocks(user_id, client, channel_id)
-        await say(text="", blocks=[{"type": "divider"}])
+        # Call the vulnerability manager to get blocks and post directly
+        blocks, fallback_text = await vulnerability_manager.view_vuln_tickets_slack_blocks(user_id, client, channel_id)
+        if blocks:
+            await say_function(channel=channel_id, blocks=blocks, text=fallback_text)
+        else:
+            await say_function(channel=channel_id, text="Could not retrieve vulnerability tickets.")
+        await say_function(text="", blocks=[{"type": "divider"}])
         return
 
+    # --- NEW: MONTHLY ISSUE STATS COMMAND ---
+    if cleaned_text_lower in ["monthly issue stats", "monthly vuln stats"]:
+        logger.info(f"User {user_id} requested monthly issue statistics.")
+        await say_function(channel=channel_id, text="Fetching monthly issue statistics, please wait...")
+        stats_blocks = await vulnerability_manager.get_monthly_issue_stats_slack_blocks()
+        if stats_blocks:
+            await say_function(channel=channel_id, blocks=stats_blocks, text="Monthly Issue Statistics")
+        else:
+            await say_function(channel=channel_id, text="Could not retrieve monthly issue statistics.")
+        await say_function(text="", blocks=[{"type": "divider"}])
+        return
 
     # --- HELP COMMANDS ---
     if cleaned_text_lower.startswith("help"):
@@ -593,73 +623,76 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                     }
                 })
             blocks.append({"type": "divider"})
-            blocks.append({
-                "type": "section",
-                "text": {
-                    "type": "mrkdwn",
-                    "text": "*📞 On-Call Information*\n"
-                            "Get the current on-call schedule from PagerDuty:\n"
-                            "• `oncall today`: See who's primary on-call today.\n"
-                            "• `oncall 7 days`: See the full schedule for the next week.\n"
-                            "• `oncall 30 days`: See the full schedule for the next month.\n"
-                            "• `oncall <number> days`: See schedule for a custom number of days."
-                }
-            })
-            blocks.append({
-                "type": "actions",
-                "elements": [
-                    {
-                        "type": "button",
-                        "action_id": "oncall_today_button_from_help",
-                        "text": {
-                            "type": "plain_text",
-                            "text": "Today's On-Call",
-                            "emoji": True
-                        },
-                        "value": "today_oncall",
-                        "style": "primary"
-                    },
-                    {
-                        "type": "button",
-                        "action_id": "oncall_1week_button_from_help",
-                        "text": {
-                            "type": "plain_text",
-                            "text": "Next 7 Days On-Call",
-                            "emoji": True
-                        },
-                        "value": "1_week_oncall",
-                        "style": "primary"
-                    },
-                    {
-                        "type": "button",
-                        "action_id": "oncall_1month_button_from_help",
-                        "text": {
-                            "type": "plain_text",
-                            "text": "Next 30 Days On-Call",
-                            "emoji": True
-                        },
-                        "value": "1_month_oncall",
-                        "style": "primary"
-                    },
-                     {
-                        "type": "button",
-                        "text": {
-                            "type": "plain_text",
-                            "text": "📞 Add New On-Call",
-                            "emoji": True
-                        },
-                        "action_id": "open_add_oncall_schedule_modal"
+            if oncall_service:
+                blocks.append({
+                    "type": "section",
+                    "text": {
+                        "type": "mrkdwn",
+                        "text": "*📞 On-Call Information*\n"
+                                "Get the current on-call schedule from PagerDuty:\n"
+                                "• `oncall today`: See who's primary on-call today.\n"
+                                "• `oncall 7 days`: See the full schedule for the next week.\n"
+                                "• `oncall 30 days`: See the full schedule for the next month.\n"
+                                "• `oncall <number> days`: See schedule for a custom number of days."
                     }
-                ]
-            })
-            blocks.append({"type": "divider"})
+                })
+                blocks.append({
+                    "type": "actions",
+                    "elements": [
+                        {
+                            "type": "button",
+                            "action_id": "oncall_today_button_from_help",
+                            "text": {
+                                "type": "plain_text",
+                                "text": "Today's On-Call",
+                                "emoji": True
+                            },
+                            "value": "today_oncall",
+                            "style": "primary"
+                        },
+                        {
+                            "type": "button",
+                            "action_id": "oncall_1week_button_from_help",
+                            "text": {
+                                "type": "plain_text",
+                                "text": "Next 7 Days On-Call",
+                                "emoji": True
+                            },
+                            "value": "1_week_oncall",
+                            "style": "primary"
+                        },
+                        {
+                            "type": "button",
+                            "action_id": "oncall_1month_button_from_help",
+                            "text": {
+                                "type": "plain_text",
+                                "text": "Next 30 Days On-Call",
+                                "emoji": True
+                            },
+                            "value": "1_month_oncall",
+                            "style": "primary"
+                        },
+                         {
+                            "type": "button",
+                            "text": {
+                                "type": "plain_text",
+                                "text": "📞 Add New On-Call",
+                                "emoji": True
+                            },
+                            "action_id": "open_add_oncall_schedule_modal"
+                        }
+                    ]
+                })
+                blocks.append({"type": "divider"})
+            
             blocks.append({ # Vulnerability Help Section
                 "type": "section",
                 "text": {
                     "type": "mrkdwn",
                     "text": "*🛡️ Vulnerability Tools*\n"
                             "• `vulnerability` or `vuln`: Opens a menu for vulnerability features.\n"
-                            "• `vuln tickets`: View vulnerability tickets report."
+                            "• `vuln tickets`: View vulnerability tickets report.\n"
+                            "• `monthly issue stats`: View monthly open/closed issue statistics."
                 }
             })
             blocks.append({
@@ -684,6 +717,11 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                         "type": "button",
                         "text": {"type": "plain_text", "text": "✉️ Add Auto Label", "emoji": True},
                         "action_id": "add_auto_label"
+                    },
+                    {
+                        "type": "button",
+                        "text": {"type": "plain_text", "text": "📊 Monthly Issue Stats", "emoji": True},
+                        "action_id": "view_monthly_issue_stats_button"
                     }
                 ]
             })
@@ -822,18 +860,21 @@ async def handle_oncall_today_button_click(ack, body, respond, client, logger):
     channel_id = body["channel"]["id"]
     logger.info(f"User <@{user_id}> clicked 'Today's On-Call' button.")
     await respond(text="Fetching on-call data, please wait...")
-    try:
-        blocks, fallback_text = await oncall_service.get_oncall_today_slack_blocks(user_id)
-        await client.chat_postMessage(
-            channel=channel_id,
-            blocks=blocks,
-            text=fallback_text
-        )
-        logger.info(f"Posted today's on-call schedule to channel {channel_id}.")
-    except Exception as e:
-        logger.error(f"Failed to handle 'Today's On-Call' button click for user {user_id}: {e}", exc_info=True)
-        await respond(f"Oops! I couldn't fetch today's on-call information right now. Error: {e}")
-    await client.chat_postMessage(channel=channel_id, text="", blocks=[{"type": "divider"}])
+    if oncall_service:
+        try:
+            blocks, fallback_text = await oncall_service.get_oncall_today_slack_blocks(user_id)
+            await client.chat_postMessage(
+                channel=channel_id,
+                blocks=blocks,
+                text=fallback_text
+            )
+            logger.info(f"Posted today's on-call schedule to channel {channel_id}.")
+        except Exception as e:
+            logger.error(f"Failed to handle 'Today's On-Call' button click for user {user_id}: {e}", exc_info=True)
+            await respond(f"Oops! I couldn't fetch today's on-call information right now. Error: {e}")
+    else:
+        await respond("On-call features are currently disabled. Please contact the bot administrator.")
+    await client.chat_postMessage(channel=channel_id, text="",  blocks=[{"type": "divider"}])
 
 @app.action("oncall_1week_button")
 @app.action("oncall_1week_button_from_help")
@@ -843,17 +884,20 @@ async def handle_oncall_1week_button_click(ack, body, respond, client, logger):
     channel_id = body["channel"]["id"]
     logger.info(f"User <@{user_id}> clicked 'Next 7 Days On-Call' button.")
     await respond(text="Fetching on-call data, please wait...")
-    try:
-        blocks, fallback_text = await oncall_service.get_oncall_1week_slack_blocks(user_id)
-        await client.chat_postMessage(
-            channel=channel_id,
-            blocks=blocks,
-            text=fallback_text
-        )
-        logger.info(f"Posted next 7 days on-call schedule to channel {channel_id}.")
-    except Exception as e:
-        logger.error(f"Failed to handle 'Next 7 Days On-Call' button click for user {user_id}: {e}", exc_info=True)
-        await respond(f"Oops! I couldn't fetch the 1-week on-call information right now. Error: {e}")
+    if oncall_service:
+        try:
+            blocks, fallback_text = await oncall_service.get_oncall_1week_slack_blocks(user_id)
+            await client.chat_postMessage(
+                channel=channel_id,
+                blocks=blocks,
+                text=fallback_text
+            )
+            logger.info(f"Posted next 7 days on-call schedule to channel {channel_id}.")
+        except Exception as e:
+            logger.error(f"Failed to handle 'Next 7 Days On-Call' button click for user {user_id}: {e}", exc_info=True)
+            await respond(f"Oops! I couldn't fetch the 1-week on-call information right now. Error: {e}")
+    else:
+        await respond("On-call features are currently disabled. Please contact the bot administrator.")
     await client.chat_postMessage(channel=channel_id, text="", blocks=[{"type": "divider"}])
 
 @app.action("oncall_1month_button")
@@ -864,17 +908,20 @@ async def handle_oncall_1month_button_click(ack, body, respond, client, logger):
     channel_id = body["channel"]["id"]
     logger.info(f"User <@{user_id}> clicked 'Next 30 Days On-Call' button.")
     await respond(text="Fetching on-call data, please wait...")
-    try:
-        blocks, fallback_text = await oncall_service.get_oncall_1month_slack_blocks(user_id)
-        await client.chat_postMessage(
-            channel=channel_id,
-            blocks=blocks,
-            text=fallback_text
-        )
-        logger.info(f"Posted next 30 days on-call schedule to channel {channel_id}.")
-    except Exception as e:
-        logger.error(f"Failed to handle 'Next 30 Days On-Call' button click for user {user_id}: {e}", exc_info=True)
-        await respond(f"Oops! I couldn't fetch the 1-month on-call information right now. Error: {e}")
+    if oncall_service:
+        try:
+            blocks, fallback_text = await oncall_service.get_oncall_1month_slack_blocks(user_id)
+            await client.chat_postMessage(
+                channel=channel_id,
+                blocks=blocks,
+                text=fallback_text
+            )
+            logger.info(f"Posted next 30 days on-call schedule to channel {channel_id}.")
+        except Exception as e:
+            logger.error(f"Failed to handle 'Next 30 Days On-Call' button click for user {user_id}: {e}", exc_info=True)
+            await respond(f"Oops! I couldn't fetch the 1-month on-call information right now. Error: {e}")
+    else:
+        await respond("On-call features are currently disabled. Please contact the bot administrator.")
     await client.chat_postMessage(channel=channel_id, text="", blocks=[{"type": "divider"}])
 
 @app.action(re.compile(r"^([a-zA-Z0-9_-]+)_topic_query_button_.*"))
@@ -957,6 +1004,7 @@ async def handle_general_remind_help_button_click(ack, body, say, logger):
             {"type": "divider"}
         ])
     await say(channel=channel_id, text="", blocks=[{"type": "divider"}])
+
 
 @app.action("submit_quick_reminder_message")
 async def handle_submit_quick_reminder_message(ack, body, say, logger):
@@ -1049,7 +1097,6 @@ async def handle_open_quick_reminder_modal(ack, body, client, logger):
             text=f"❌ Failed to open reminder form: {e}"
         )
 
-
 @app.view("submit_quick_reminder_modal_with_message")
 async def submit_quick_reminder_modal_with_message(ack, view, client, body, say, logger):
     await ack()
@@ -1095,9 +1142,7 @@ async def submit_quick_reminder_modal_with_message(ack, view, client, body, say,
             text=f"❌ An error occurred while setting your quick reminder: {e}"
         )
 
-
 # --- To-Do List Handlers ---
-
 async def present_todo_menu(client: AsyncWebClient, user_id: str, trigger_id: str = None):
     if trigger_id:
         try:
@@ -1424,27 +1469,45 @@ async def handle_open_add_oncall_schedule_modal(ack, body, client):
     trigger_id = body.get("trigger_id")
     user_id = body["user"]["id"]
     channel_id = body["channel"]["id"]
-    await oncall_service.open_add_schedule_modal(client, trigger_id, channel_id, user_id)
+    if oncall_service:
+        await oncall_service.open_add_schedule_modal(client, trigger_id, channel_id, user_id)
+    else:
+        await client.chat_postEphemeral(
+            channel=channel_id,
+            user=user_id,
+            text="On-call features are currently disabled. Please contact the bot administrator."
+        )
 
 @app.view("submit_pagerduty_schedule_modal")
 async def submit_pagerduty_schedule_modal(ack, view, client, body):
     await ack()
     user_id = body["user"]["id"]
-    await oncall_service.handle_schedule_submission(client, user_id, view)
+    if oncall_service:
+        await oncall_service.handle_schedule_submission(client, user_id, view)
+    else:
+        logger.warning(f"On-call service not enabled, skipping schedule submission for user {user_id}.")
 
 @app.options("user_select_action")
 async def load_pagerduty_users_options(ack, payload):
     await ack()
-    search_query = payload.get("value", "")
-    options = await oncall_service.search_pagerduty_users_for_slack_options(search_query)
-    return {"options": options}
+    if oncall_service:
+        search_query = payload.get("value", "")
+        options = await oncall_service.search_pagerduty_users_for_slack_options(search_query)
+        return {"options": options}
+    else:
+        logger.warning("On-call service not enabled, cannot load PagerDuty user options.")
+        return {"options": []}
 
 @app.options("schedule_select_action")
 async def load_pagerduty_schedules_options(ack, payload):
     await ack()
-    search_query = payload.get("value", "")
-    options = await oncall_service.search_pagerduty_schedules_for_slack_options(search_query)
-    return {"options": options}
+    if oncall_service:
+        search_query = payload.get("value", "")
+        options = await oncall_service.search_pagerduty_schedules_for_slack_options(search_query)
+        return {"options": options}
+    else:
+        logger.warning("On-call service not enabled, cannot load PagerDuty schedule options.")
+        return {"options": []}
 
 # --- VULNERABILITY FEATURE HANDLERS (Delegating to vulnerability_manager) ---
 @app.action("open_vulnerability_menu")
@@ -1453,29 +1516,26 @@ async def handle_open_vulnerability_menu(ack, body, client):
     trigger_id = body["trigger_id"]
     channel_id = body.get('channel', {}).get('id') or body.get('container', {}).get('channel_id')
     logger.info(f"Action 'open_vulnerability_menu' triggered by {body['user']['id']} with trigger_id: {trigger_id}")
+    # vulnerability_manager.open_vulnerability_menu is assumed to be defined in your vulnerability_manager.py
+    # If not, you might need to implement a modal for this menu within vulnerability_manager.py
     await vulnerability_manager.open_vulnerability_menu(client, trigger_id, channel_id)
 
-
-@app.action("view_vuln_tickets_report") # Changed action ID here
-async def handle_view_vuln_tickets_report(ack, body, client): # Changed function name
+@app.action("view_vuln_tickets_report")
+async def handle_view_vuln_tickets_report(ack, body, client):
     await ack()
     user_id = body["user"]["id"]
-    channel_id = body["channel"]["id"] # Get channel ID from the action body
+    channel_id = body["channel"]["id"]
     # Calling the service function, passing client and channel_id
     blocks, fallback_text = await vulnerability_manager.view_vuln_tickets_slack_blocks(user_id, client, channel_id)
-    # The vulnerability service function already posts the message, so we don't need `say` here.
-    # But it returns the blocks for consistency if needed elsewhere.
-    await client.chat_postMessage(channel=channel_id, blocks=blocks, text=fallback_text) # Post the report
+    await client.chat_postMessage(channel=channel_id, blocks=blocks, text=fallback_text)
     logger.info(f"View vuln tickets initiated by {user_id}. Output posted to {channel_id}.")
 
 async def run_manual_daily_report(client: AsyncWebClient):
-    # exactly the “manual” path, but without Slack‐button context
     await vulnerability_manager.send_all_scheduled_vuln_reports(
         client,
         manual_trigger=True
     )
 
-# NEW ACTION HANDLER: Trigger manual daily report
 @app.action("send_daily_vuln_report_now")
 async def handle_send_daily_vuln_report_now(ack, body, client, respond):
     await ack()
@@ -1495,41 +1555,31 @@ async def handle_send_daily_vuln_report_now(ack, body, client, respond):
         )
     logger.info(f"Manual daily report trigger complete for user {user_id}.")
 
-# NEW ACTION HANDLER: Trigger manual daily report
-# In main.py, locate the handle_add_auto_label function (around line 1509)
-# In main.py, locate the handle_add_auto_label function (around line 1509 based on your traceback)
-
-# You will need to import SERVICE_MAP from vulnerability_manager.py
-# Add this import at the top of your main.py if not already present:
-# from services.vulnerability_manager import SERVICE_MAP
-
-# In main.py, locate the handle_add_auto_label function
-
-# In main.py, locate the handle_add_auto_label function
-
 @app.action("add_auto_label")
 async def handle_add_auto_label(ack, body, client, logger):
     await ack()
     user_id = body["user"]["id"]
+    channel_id = body["channel"]["id"]
     logger.info(f"User {user_id} manually triggered 'Add Auto Label'.")
 
     try:
         feedback_messages = []
 
-        # Part 1: Service-specific auto-labeling
+        # Part 1: Service-specific auto-labeling (if still desired)
+        # This will now use the new httpx-based _ensure_label_exists
         if hasattr(vulnerability_manager, 'SERVICE_MAP'):
             for service_key in vulnerability_manager.SERVICE_MAP.keys():
                 logger.info(f"Running service-specific auto-labeling for: {service_key}")
-                # Assuming run_auto_labeling_for_service handles its own feedback/logging internally
+                # run_auto_labeling_for_service still uses _get_issues_for_service (dummy data)
+                # If you want this to process real data, replace _get_issues_for_service in vulnerability_manager.py
                 service_output_lines = await vulnerability_manager.run_auto_labeling_for_service(service_key)
                 feedback_messages.extend(service_output_lines)
         else:
             feedback_messages.append("Error: SERVICE_MAP not found in vulnerability_manager. Cannot perform service-specific auto-labeling.")
-            logger.error("SERVICE_MAP not found in vulnerability_manager. Check vulnerability_manager.py for correct variable name and import.")
+            logger.error("SERVICE_MAP not found in vulnerability_manager.")
 
 
-        # Part 2: Month-year labeling for all issues
-        # Now calling the dedicated month-year labeling function
+        # Part 2: Month-year labeling for all issues (uses new httpx-based logic)
         if hasattr(vulnerability_manager, 'label_issues_by_creation_month_year'):
             logger.info("Starting general month-year labeling...")
             month_year_output_lines = await vulnerability_manager.label_issues_by_creation_month_year()
@@ -1540,43 +1590,70 @@ async def handle_add_auto_label(ack, body, client, logger):
 
 
         final_response_text = "\n".join(feedback_messages)
-        if not final_response_text: # If no feedback messages were generated
+        if not final_response_text:
             final_response_text = "Auto-labeling processes initiated. No specific output received, check logs for details."
 
-        await client.chat_postMessage(channel=body["channel"]["id"], text=final_response_text)
+        await client.chat_postMessage(channel=channel_id, text=final_response_text)
 
     except Exception as e:
         logger.error(f"Failed to run auto-labeling from 'Add Auto Label' button: {e}")
-        await client.chat_postMessage(channel=body["channel"]["id"], text=f"Error during auto-labeling: {e}")
+        await client.chat_postMessage(channel=channel_id, text=f"Error during auto-labeling: {e}")
 
-# Initialize APScheduler (declare it globally or as part of your app's main class if you have one)
+# NEW ACTION HANDLER: Trigger monthly issue stats report
+@app.action("view_monthly_issue_stats_button")
+async def handle_view_monthly_issue_stats_button(ack, body, client):
+    await ack()
+    user_id = body["user"]["id"]
+    channel_id = body["channel"]["id"]
+    logger.info(f"User {user_id} clicked 'Monthly Issue Stats' button.")
+    await client.chat_postMessage(channel=channel_id, text="Fetching monthly issue statistics, please wait...")
+    stats_blocks = await vulnerability_manager.get_monthly_issue_stats_slack_blocks()
+    if stats_blocks:
+        await client.chat_postMessage(channel=channel_id, blocks=stats_blocks, text="Monthly Issue Statistics")
+    else:
+        await client.chat_postMessage(channel=channel_id, text="Could not retrieve monthly issue statistics.") # Corrected client.chat.postMessage
+    logger.info(f"Monthly issue statistics initiated by {user_id}. Output posted to {channel_id}.")
+
+
+# Initialize APScheduler
 scheduler = AsyncIOScheduler(timezone=BOT_TIMEZONE_STR)
 
 async def run_periodic_reports(client: AsyncWebClient):
-    """
-    Function to be scheduled: runs the daily vulnerability reports.
-    """
     logger.info("Running scheduled vulnerability report.")
     await vulnerability_manager.send_all_scheduled_vuln_reports(client, manual_trigger=False)
     logger.info("Scheduled vulnerability report completed.")
 
-# NEW function to trigger the "manual" report logic via scheduler (manual_trigger=True)
 async def run_manual_daily_report_via_scheduler(client: AsyncWebClient):
     logger.info("Auto-triggering manual daily vulnerability report (10 AM IST).")
     await vulnerability_manager.send_all_scheduled_vuln_reports(
         client,
-        manual_trigger=True # This makes it behave like the "Send Daily Report Now" button
+        manual_trigger=True
     )
     logger.info("Auto-triggered manual daily report complete (10 AM IST).")
 
-# NEW function to trigger the "manual" report logic via scheduler (manual_trigger=True)
-async def run_auto_labeling_for_service(client: AsyncWebClient):
-    logger.info("Auto-triggering manual daily vulnerability report (10 AM IST).")
-    await vulnerability_manager.send_all_scheduled_vuln_reports(
-        client,
-        manual_trigger=True # This makes it behave like the "Send Daily Report Now" button
-    )
-    logger.info("Auto-triggered manual daily report complete (10 AM IST).")
+# NEW: Scheduled function for auto-labeling
+async def run_auto_labeling_scheduled(client: AsyncWebClient):
+    logger.info("Running scheduled auto-labeling (month-year labels).")
+    feedback_messages = await vulnerability_manager.label_issues_by_creation_month_year()
+    logger.info(f"Scheduled auto-labeling completed with feedback: {feedback_messages}")
+    # Optionally post feedback to a specific channel if needed
+    # await client.chat_postMessage(channel="YOUR_ADMIN_CHANNEL_ID", text="\n".join(feedback_messages))
+
+# NEW: Scheduled function to fetch and report monthly issue stats
+async def fetch_and_report_monthly_issue_stats(client: AsyncWebClient):
+    logger.info("Fetching and reporting monthly issue statistics.")
+    stats_blocks = await vulnerability_manager.get_monthly_issue_stats_slack_blocks()
+    if stats_blocks:
+        # You might want a dedicated channel for these periodic reports
+        await client.chat_postMessage(
+            channel=vulnerability_manager.REPORT_CHANNEL_ID, # Or a dedicated stats channel
+            blocks=stats_blocks,
+            text="Monthly Vulnerability Issue Statistics"
+        )
+        logger.info("Monthly issue statistics report sent.")
+    else:
+        logger.warning("Could not generate monthly issue statistics report.")
+
 # --- Start Bot Function ---
 async def start_bot():
     """Main function to initialize services and start the Slack app."""
@@ -1596,12 +1673,21 @@ async def start_bot():
         sys.exit(1)
     # Initialize all services
     await initialize_all_services(app.client)
-    # Schedule the existing 7 AM daily vulnerability report (automated)
+    
+    # Schedule existing reports
     scheduler.add_job(run_periodic_reports, CronTrigger(hour=16, minute=5), args=[app.client])
     logger.info(f"Scheduled daily vulnerability report for 7:00 AM {BOT_TIMEZONE_STR} (automated).")
-    # NEW: Schedule the manual daily vulnerability report to run automatically at 10 AM IST
-    scheduler.add_job(run_manual_daily_report_via_scheduler, CronTrigger(hour=10, minute=00), args=[app.client])
+    scheduler.add_job(run_manual_daily_report_via_scheduler, CronTrigger(hour=10, minute=0), args=[app.client])
     logger.info(f"Scheduled daily vulnerability report for 10:00 AM {BOT_TIMEZONE_STR} (auto-triggering 'Send Now' logic).")
+    
+    # NEW: Schedule auto-labeling to run daily (e.g., at 2 AM)
+    scheduler.add_job(run_auto_labeling_scheduled, CronTrigger(hour=2, minute=0), args=[app.client])
+    logger.info(f"Scheduled auto-labeling for 2:00 AM {BOT_TIMEZONE_STR} daily.")
+
+    # NEW: Schedule monthly issue statistics report (e.g., 1st day of month at 8 AM)
+    scheduler.add_job(fetch_and_report_monthly_issue_stats, CronTrigger(day='1', hour=8, minute=0), args=[app.client])
+    logger.info(f"Scheduled monthly issue statistics report for 8:00 AM {BOT_TIMEZONE_STR} on the 1st day of each month.")
+
     # Start the scheduler
     scheduler.start()
     # Start the Slack Socket Mode handler
@@ -1610,7 +1696,9 @@ async def start_bot():
 
 if __name__ == "__main__":
     try:
+        # Set a more detailed logging for main.py as well
         logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+        # Set vulnerability_manager logger to DEBUG for more detailed output if needed for debugging
         logging.getLogger('services.vulnerability_manager').setLevel(logging.DEBUG)
 
         asyncio.run(start_bot())
