@@ -16,6 +16,9 @@ from slack_sdk.errors import SlackApiError
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from dotenv import load_dotenv
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.cron import CronTrigger
+
 
 # --- Import Services ---
 from services.task_list import (
@@ -32,6 +35,7 @@ import services.oncall as oncall_service
 # NEW: Import the consolidated vulnerability manager
 import services.vulnerability_manager as vulnerability_manager
 
+scheduler = AsyncIOScheduler(timezone="Asia/Kolkata")
 
 # Load environment variables from .env file
 load_dotenv()
@@ -1460,6 +1464,12 @@ async def handle_view_vuln_tickets_report(ack, body, client): # Changed function
     await client.chat_postMessage(channel=channel_id, blocks=blocks, text=fallback_text) # Post the report
     logger.info(f"View vuln tickets initiated by {user_id}. Output posted to {channel_id}.")
 
+async def run_manual_daily_report(client: AsyncWebClient):
+    # exactly the “manual” path, but without Slack‐button context
+    await vulnerability_manager.send_all_scheduled_vuln_reports(
+        client,
+        manual_trigger=True
+    )
 
 # NEW ACTION HANDLER: Trigger manual daily report
 @app.action("send_daily_vuln_report_now")
@@ -1495,31 +1505,43 @@ async def run_periodic_reports(client: AsyncWebClient):
     await vulnerability_manager.send_all_scheduled_vuln_reports(client, manual_trigger=False)
     logger.info("Scheduled vulnerability report completed.")
 
+# NEW function to trigger the "manual" report logic via scheduler (manual_trigger=True)
+async def run_manual_daily_report_via_scheduler(client: AsyncWebClient):
+    logger.info("Auto-triggering manual daily vulnerability report (10 AM IST).")
+    await vulnerability_manager.send_all_scheduled_vuln_reports(
+        client,
+        manual_trigger=True # This makes it behave like the "Send Daily Report Now" button
+    )
+    logger.info("Auto-triggered manual daily report complete (10 AM IST).")
+
 # --- Start Bot Function ---
 async def start_bot():
     """Main function to initialize services and start the Slack app."""
     logger.info("Bot is starting in Socket Mode...")
+    # Environment variable checks
     if not os.environ.get("SLACK_BOT_TOKEN"):
         logger.error("Error: SLACK_BOT_TOKEN environment variable not set. Exiting.")
-        import sys; sys.exit(1)
+        sys.exit(1)
     if not os.environ.get("SLACK_APP_TOKEN"):
         logger.error("Error: SLACK_APP_TOKEN environment variable not set (required for Socket Mode). Exiting.")
-        import sys; sys.exit(1)
+        sys.exit(1)
     if not os.environ.get("SLACK_SIGNING_SECRET"):
         logger.error("Error: SLACK_SIGNING_SECRET environment variable not set (required for AsyncApp). Exiting.")
-        import sys; sys.exit(1)
-
+        sys.exit(1)
     if "GITHUB_TOKEN" not in os.environ:
         logger.error("Error: GITHUB_TOKEN environment variable is not set. Vulnerability reports and auto-labeling will not work. Exiting.")
-        import sys; sys.exit(1)
-
+        sys.exit(1)
+    # Initialize all services
     await initialize_all_services(app.client)
-
+    # Schedule the existing 7 AM daily vulnerability report (automated)
     scheduler.add_job(run_periodic_reports, CronTrigger(hour=7, minute=0), args=[app.client])
+    logger.info(f"Scheduled daily vulnerability report for 7:00 AM {BOT_TIMEZONE_STR} (automated).")
+    # NEW: Schedule the manual daily vulnerability report to run automatically at 10 AM IST
+    scheduler.add_job(run_manual_daily_report_via_scheduler, CronTrigger(hour=10, minute=00), args=[app.client])
+    logger.info(f"Scheduled daily vulnerability report for 10:00 AM {BOT_TIMEZONE_STR} (auto-triggering 'Send Now' logic).")
+    # Start the scheduler
     scheduler.start()
-    logger.info(f"Scheduled daily vulnerability report for 7:00 AM {BOT_TIMEZONE_STR}.")
-
-
+    # Start the Slack Socket Mode handler
     handler = AsyncSocketModeHandler(app, os.environ.get("SLACK_APP_TOKEN"))
     await handler.start_async()
 
