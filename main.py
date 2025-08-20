@@ -1515,9 +1515,9 @@ async def start_bot():
 
     await initialize_all_services(app.client)
 
-    scheduler.add_job(run_periodic_reports, CronTrigger(hour=6, minute=0), args=[app.client])
+    scheduler.add_job(run_periodic_reports, CronTrigger(hour=7, minute=0), args=[app.client])
     scheduler.start()
-    logger.info(f"Scheduled daily vulnerability report for 6:00 AM {BOT_TIMEZONE_STR}.")
+    logger.info(f"Scheduled daily vulnerability report for 7:00 AM {BOT_TIMEZONE_STR}.")
 
 
     handler = AsyncSocketModeHandler(app, os.environ.get("SLACK_APP_TOKEN"))
