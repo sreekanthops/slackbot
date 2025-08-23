@@ -9,7 +9,8 @@ from datetime import datetime, timedelta
 import pytz
 from typing import List, Dict, Any, Optional, Tuple
 import sys
-
+import subprocess
+import services.auto_assign_issues
 from slack_bolt.async_app import AsyncApp
 from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
 from slack_sdk.web.async_client import AsyncWebClient
@@ -722,6 +723,11 @@ async def general_message_handler_logic(text_raw: str, user_id: str, channel_id:
                         "type": "button",
                         "text": {"type": "plain_text", "text": "📊 Monthly Issue Stats", "emoji": True},
                         "action_id": "view_monthly_issue_stats_button"
+                    },
+                    {
+                        "type": "button",
+                        "text": {"type": "plain_text", "text": "🤖 Auto Assign"},
+                        "action_id": "auto_assign_vuln_issues"
                     }
                 ]
             })
@@ -1599,6 +1605,68 @@ async def handle_add_auto_label(ack, body, client, logger):
         logger.error(f"Failed to run auto-labeling from 'Add Auto Label' button: {e}")
         await client.chat_postMessage(channel=channel_id, text=f"Error during auto-labeling: {e}")
 
+@app.action("auto_assign_vuln_issues")
+async def handle_auto_assign(ack, body, client, logger):
+    await ack()
+    channel = body["channel"]["id"]
+    user = body["user"]["id"]
+    script_path = "./services/auto_assign_issues.py"
+    try:
+        await client.chat_postMessage(
+            channel=channel,
+            text=f"🔄 <@{user}> started auto-assigning vulnerability issues using `{script_path}`..."
+        )
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, script_path,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT
+        )
+        results_lines = []
+        while True:
+            line = await process.stdout.readline()
+            if not line:
+                break
+            decoded_line = line.decode().strip()
+            # --- START OF FIX ---
+            # Only append and send lines that actually have content
+            if decoded_line: # Check if the stripped line is not empty
+                results_lines.append(decoded_line)
+                # If you want to send updates as they come, enable this:
+                # await client.chat_postMessage(channel=channel, text=decoded_line)
+            # --- END OF FIX ---
+        await process.wait()
+        # --- START OF FIX ---
+        # Send all results in a single message if they're not too long, or send each non-empty line
+        if results_lines:
+            # Join all lines into a single string for a more compact message
+            # If the combined message might be too long for Slack (over 4000 characters),
+            # you might need to chunk it or send as a file.
+            # For now, let's assume the summary is concise.
+            combined_results = "\n".join(results_lines)
+            await client.chat_postMessage(channel=channel, text=combined_results)
+        else:
+            await client.chat_postMessage(channel=channel, text="No significant output from the auto-assign script.")
+        # --- END OF FIX ---
+        if process.returncode != 0:
+            await client.chat_postMessage(
+                channel=channel,
+                text=f"⚠️ Auto-assign script exited with code {process.returncode}. Check logs for details."
+            )
+        else:
+            await client.chat_postMessage(channel=channel, text="✅ Auto-assign script completed successfully.")
+    except FileNotFoundError:
+        logger.error(f"Auto-assign script not found at {script_path}", exc_info=True)
+        await client.chat_postMessage(
+            channel=channel,
+            text=f"❌ Error: Auto-assign script not found at `{script_path}`. Please check the path."
+        )
+    except Exception as e:
+        logger.error("Auto-assign failed", exc_info=True)
+        await client.chat_postMessage(
+            channel=channel,
+            text=f"❌ Auto-assign failed: {e}"
+        )
+
 # NEW ACTION HANDLER: Trigger monthly issue stats report
 @app.action("view_monthly_issue_stats_button")
 async def handle_view_monthly_issue_stats_button(ack, body, client):
@@ -1613,7 +1681,6 @@ async def handle_view_monthly_issue_stats_button(ack, body, client):
     else:
         await client.chat_postMessage(channel=channel_id, text="Could not retrieve monthly issue statistics.") # Corrected client.chat.postMessage
     logger.info(f"Monthly issue statistics initiated by {user_id}. Output posted to {channel_id}.")
-
 
 # Initialize APScheduler
 scheduler = AsyncIOScheduler(timezone=BOT_TIMEZONE_STR)
